@@ -16,7 +16,8 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { after, describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
+import { pdfProbe } from "../src/agent/subagents/pdf-ops.ts";
 import { createPdfReadTools } from "../src/agent/tools/pdf-read.ts";
 import { createWebTools } from "../src/agent/tools/web.ts";
 import { safeFetchOverride } from "../src/agent/tools/safe-fetch.ts";
@@ -71,6 +72,14 @@ async function newDir(): Promise<string> {
 	tempDirs.push(dir);
 	return dir;
 }
+before(async () => {
+	// Warm pdfjs (pdf.mjs and its fake worker) outside web_fetch_pdf's 30s tool
+	// timeout so cold module loading under tsx does not time out on a busy host.
+	const dir = await newDir();
+	const warmupPath = path.join(dir, "warmup.pdf");
+	await fs.writeFile(warmupPath, PDF_BYTES);
+	await pdfProbe(warmupPath);
+});
 after(async () => {
 	await Promise.all(tempDirs.map((d) => fs.rm(d, { recursive: true, force: true })));
 });
@@ -271,6 +280,161 @@ describe("research downloads stop at their size cap", () => {
 		try {
 			const out = asText(await createWebTools(() => null).web_fetch!.execute!("t15", { url: "https://example.com/unicode.txt" }));
 			assert.match(out, /naïve café ∑ 𝔼/);
+		} finally {
+			safeFetchOverride.current = undefined;
+		}
+	});
+});
+
+describe("researcher pdf tools cleanup and abort handling", () => {
+	function trackedResponse(contentType: string, status = 200, statusText = "OK") {
+		const state = { cancelled: false };
+		const body = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(PDF_BYTES.slice());
+			},
+			cancel() {
+				state.cancelled = true;
+			},
+		});
+		return { state, response: new Response(body, { status, statusText, headers: { "content-type": contentType } }) };
+	}
+
+	/** Valid PDF header/catalog (passes pdfProbe) with a missing page object (fails pdfInfo). */
+	function brokenPagePdf(): Uint8Array {
+		const objects: string[] = [];
+		objects[1] = "<</Type/Catalog/Pages 2 0 R>>";
+		objects[2] = "<</Type/Pages/Kids[99 0 R]/Count 1>>";
+		let pdf = "%PDF-1.4\n";
+		const offsets: number[] = [];
+		for (let id = 1; id < objects.length; id++) {
+			offsets[id] = pdf.length;
+			pdf += `${id} 0 obj\n${objects[id]}\nendobj\n`;
+		}
+		const xrefStart = pdf.length;
+		pdf += `xref\n0 ${objects.length}\n0000000000 65535 f \n`;
+		for (let id = 1; id < objects.length; id++) {
+			pdf += `${String(offsets[id]!).padStart(10, "0")} 00000 n \n`;
+		}
+		pdf += `trailer\n<</Size ${objects.length}/Root 1 0 R>>\nstartxref\n${xrefStart}\n%%EOF\n`;
+		return new TextEncoder().encode(pdf);
+	}
+
+	it("web_fetch_pdf cancels unconsumed response bodies on HTTP errors and non-PDF responses", async () => {
+		const dir = await newDir();
+		const tools = createPdfReadTools(dir);
+
+		const notFound = trackedResponse("text/plain", 404, "Not Found");
+		safeFetchOverride.current = async () => notFound.response;
+		try {
+			const out = asText(await tools.web_fetch_pdf!.execute!("t17", { url: "https://example.com/missing.pdf" }));
+			assert.match(out, /web_fetch_pdf failed.*HTTP 404/);
+			assert.equal(notFound.state.cancelled, true, "HTTP error response body should be cancelled");
+		} finally {
+			safeFetchOverride.current = undefined;
+		}
+
+		const html = trackedResponse("text/html", 200, "OK");
+		safeFetchOverride.current = async () => html.response;
+		try {
+			const out = asText(await tools.web_fetch_pdf!.execute!("t18", { url: "https://example.com/not-a-pdf" }));
+			assert.match(out, /web_fetch_pdf failed.*Not a PDF/);
+			assert.equal(html.state.cancelled, true, "non-PDF response body should be cancelled");
+		} finally {
+			safeFetchOverride.current = undefined;
+		}
+	});
+
+	it("web_fetch_pdf forwards the tool abort signal to safeFetch and propagates aborts", async () => {
+		const dir = await newDir();
+		const tools = createPdfReadTools(dir);
+		const controller = new AbortController();
+		let forwardedSignal: AbortSignal | null | undefined;
+		safeFetchOverride.current = async (_url, init) => {
+			forwardedSignal = init.signal;
+			return await new Promise<Response>((_resolve, reject) => {
+				init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+				controller.abort();
+			});
+		};
+		try {
+			await assert.rejects(
+				() => tools.web_fetch_pdf!.execute!("t19", { url: "https://example.com/slow.pdf" }, controller.signal),
+				/aborted/i,
+			);
+			assert.equal(forwardedSignal?.aborted, true, "tool abort should propagate to safeFetch's signal");
+			assert.deepEqual(await fs.readdir(dir), [], "nothing should be written after abort");
+		} finally {
+			safeFetchOverride.current = undefined;
+		}
+	});
+
+	it("web_fetch_pdf cancels the body and writes nothing when aborted as safeFetch resolves", async () => {
+		const dir = await newDir();
+		const tools = createPdfReadTools(dir);
+		const controller = new AbortController();
+		const tracked = trackedResponse("application/pdf");
+		safeFetchOverride.current = async () => {
+			controller.abort();
+			return tracked.response;
+		};
+		try {
+			await assert.rejects(
+				() => tools.web_fetch_pdf!.execute!("t20", { url: "https://example.com/late-abort.pdf" }, controller.signal),
+				/aborted/i,
+			);
+			assert.equal(tracked.state.cancelled, true, "response body should be cancelled when aborted after fetch");
+			assert.deepEqual(await fs.readdir(dir), [], "aborted download should not write a file");
+		} finally {
+			safeFetchOverride.current = undefined;
+		}
+	});
+
+	it("web_fetch_pdf removes the downloaded file when pdfInfo fails after pdfProbe", async () => {
+		const dir = await newDir();
+		const tools = createPdfReadTools(dir);
+		const bytes = brokenPagePdf();
+		safeFetchOverride.current = async () =>
+			new Response(bytes.slice().buffer as ArrayBuffer, { headers: { "content-type": "application/pdf" } });
+		try {
+			const out = asText(await tools.web_fetch_pdf!.execute!("t21", { url: "https://example.com/broken-page.pdf" }));
+			assert.match(out, /web_fetch_pdf failed/);
+			assert.deepEqual(await fs.readdir(dir), [], "failed pdfInfo should not leave a temp PDF behind");
+		} finally {
+			safeFetchOverride.current = undefined;
+		}
+	});
+
+	it("researcher pdf tools reject immediately when given a pre-aborted signal", async () => {
+		const dir = await newDir();
+		const tools = createPdfReadTools(dir);
+		const filePath = path.join(dir, "existing.pdf");
+		await fs.writeFile(filePath, PDF_BYTES);
+		const controller = new AbortController();
+		controller.abort();
+		let fetchCalls = 0;
+		safeFetchOverride.current = async () => {
+			fetchCalls++;
+			return pdfResponse();
+		};
+		try {
+			await assert.rejects(
+				() => tools.web_fetch_pdf!.execute!("t22", { url: "https://example.com/paper.pdf" }, controller.signal),
+				/aborted/i,
+			);
+			assert.equal(fetchCalls, 0, "pre-aborted web_fetch_pdf must not call safeFetch");
+			await assert.rejects(
+				() => tools.pdf_info!.execute!("t23", { path: filePath }, controller.signal),
+				/aborted/i,
+			);
+			await assert.rejects(
+				() => tools.pdf_extract!.execute!("t24", { path: filePath, pages: "1" }, controller.signal),
+				/aborted/i,
+			);
+			await assert.rejects(
+				() => tools.pdf_search!.execute!("t25", { path: filePath, query: "theorem" }, controller.signal),
+				/aborted/i,
+			);
 		} finally {
 			safeFetchOverride.current = undefined;
 		}
