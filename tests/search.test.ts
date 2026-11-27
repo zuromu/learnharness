@@ -366,3 +366,85 @@ it("Firecrawl drops invalid result rows and normalizes only search descriptions"
 		{ title: "https://example.com", url: "https://example.com", snippet: "" },
 	]);
 });
+
+const ALL_ADAPTERS = [
+	{ label: "Tavily", create: tavilyProvider },
+	{ label: "Brave", create: braveProvider },
+	{ label: "Exa", create: exaProvider },
+	{ label: "Firecrawl", create: firecrawlProvider },
+	{ label: "Ollama", create: ollamaProvider },
+] as const;
+
+describe("search adapters abort propagation and rejected body cleanup", () => {
+	for (const { label, create } of ALL_ADAPTERS) {
+		it(`${label}: skips fetch when pre-aborted and forwards caller aborts`, async () => {
+			let calls = 0;
+			let forwardedSignal: AbortSignal | undefined;
+			const provider = create("fake-key", async (_url, init) => {
+				calls++;
+				forwardedSignal = init.signal ?? undefined;
+				return await new Promise<Response>((_resolve, reject) => {
+					init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+				});
+			});
+
+			const pre = new AbortController();
+			pre.abort();
+			await assert.rejects(provider.search("q", 5, pre.signal), { name: "AbortError" });
+			assert.equal(calls, 0);
+
+			const ac = new AbortController();
+			const pending = provider.search("q", 5, ac.signal);
+			setTimeout(() => ac.abort(), 15);
+			await assert.rejects(pending, { name: "AbortError" });
+			assert.equal(calls, 1);
+			assert.equal(forwardedSignal?.aborted, true);
+		});
+
+		it(`${label}: cancels body on post-fetch abort and preserves abort errors during JSON parsing`, async () => {
+			let cancelled = false;
+			const postAc = new AbortController();
+			const postBody = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(new TextEncoder().encode("{\"results\":[]}"));
+				},
+				cancel() {
+					cancelled = true;
+				},
+			});
+			const postProvider = create("fake-key", async () => {
+				postAc.abort();
+				return new Response(postBody, { status: 200 });
+			});
+			await assert.rejects(postProvider.search("q", 5, postAc.signal), { name: "AbortError" });
+			assert.equal(cancelled, true);
+
+			const parseAc = new AbortController();
+			const parseBody = new ReadableStream<Uint8Array>({
+				pull(controller) {
+					parseAc.abort();
+					controller.error(new DOMException("aborted", "AbortError"));
+				},
+			});
+			const parseProvider = create("fake-key", async () => new Response(parseBody, { status: 200 }));
+			await assert.rejects(parseProvider.search("q", 5, parseAc.signal), { name: "AbortError" });
+		});
+	}
+
+	for (const { label, create } of NEW_ADAPTERS) {
+		it(`${label}: cancels unconsumed error response bodies on non-ok HTTP status`, async () => {
+			let cancelled = false;
+			const errBody = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(new Uint8Array([1, 2, 3]));
+				},
+				cancel() {
+					cancelled = true;
+				},
+			});
+			const provider = create("fake-key", async () => new Response(errBody, { status: 503 }));
+			await assert.rejects(provider.search("q", 5), { message: `${label} search API 503` });
+			assert.equal(cancelled, true);
+		});
+	}
+});
