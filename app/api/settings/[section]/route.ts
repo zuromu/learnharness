@@ -34,6 +34,7 @@ import { isBuiltinThemeId, type AgentSettings, type AppearanceSettings, type Cha
 import {
 	SETTINGS_SECTIONS,
 	allSegmentPaths,
+	clampAgentLevels,
 	clampChatLevel,
 	clampModelsLevels,
 	effectiveSettings,
@@ -42,6 +43,7 @@ import {
 	readSettingsRecord,
 	refreshWorkerRequestAdmission,
 	themeStore,
+	validateAgentSettings,
 	validateChatSettings,
 	validateModelsSettings,
 	writeSettingsRecord,
@@ -102,13 +104,17 @@ export async function PUT(request: Request, ctx: { params: Promise<{ section: st
 		}
 	}
 	if (section === "agent") {
+		const agent = parsed.settings as AgentSettings;
+		const verdict = validateAgentSettings(agent, record.agent);
+		if (!verdict.ok) {
+			return Response.json({ error: verdict.error, supported: verdict.supported }, { status: 400 });
+		}
 		// Orphan-heal (contract fix, interlude 2026-09-26): an ON switch
 		// whose override file is gone (or whose segment left the source
 		// tree) is healed to OFF (key dropped) inside this write — never a
 		// 400. The old 400 trapped users: the record's own orphaned ON was
 		// mirrored back by every write while the disabled toggle couldn't
 		// reach the OFF escape hatch. An ON with a real file stays valid.
-		const agent = parsed.settings as AgentSettings;
 		const segments = new Set(allSegmentPaths());
 		const orphans: string[] = [];
 		for (const [path, on] of Object.entries(agent.prompts ?? {})) {
@@ -129,16 +135,15 @@ export async function PUT(request: Request, ctx: { params: Promise<{ section: st
 	// value is what lands in the record. The chat section's bare levels
 	// clamp against the record's resolved strong slot (the chain's
 	// fallback); the models section's slots each carry their own model.
-	// The agent section lands HEALED when orphaned prompt switches were
-	// found above (the healed copy) — after every write the record and
-	// file reality agree.
+	// The agent section clamps role overrides against each override's own
+	// model or its resolved tier slot, after healing orphaned prompt switches.
 	const sectionOut =
 		section === "chat"
 			? clampChatLevel(parsed.settings as ChatSettings, effectiveSettings().models.strong)
 			: section === "models"
 				? clampModelsLevels(parsed.settings as ModelsSettings)
-				: section === "agent" && agentHealed
-					? agentHealed
+				: section === "agent"
+					? clampAgentLevels(agentHealed ?? (parsed.settings as AgentSettings), effectiveSettings().models)
 					: parsed.settings;
 
 	// Read-modify-write ONE section of the record; everything else rides
