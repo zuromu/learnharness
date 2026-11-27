@@ -8,10 +8,11 @@
  *   section ∈ general | chat | agent | appearance | graph | compaction | models | dictation
  *   Body: the complete desired section object. Parse + validate strictly
  *   (server/settings-body.ts): a bad shape/type is a 400 carrying the
- *   supported list where one exists. The chat and models sections
+ *   supported list where one exists. The chat, models, and agent sections
  *   additionally pass the catalog gate (validateChatSettings /
- *   validateModelsSettings — unknown provider/model = 400, except unchanged
- *   model-slot selections may remain saved while unavailable). Thinking
+ *   validateModelsSettings / validateAgentSettings: unknown provider/model
+ *   is a 400, except unchanged saved slot or role selections may remain
+ *   while unavailable). Thinking
  *   levels never reject a write (owner, interlude 2026-09-22): a pinned
  *   level CLAMPS to the named model's nearest supported level and the
  *   clamped value is stored — model swaps just work, same as the

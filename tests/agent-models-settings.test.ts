@@ -30,7 +30,7 @@ const { readSettings: readSettingsRecord, writeSettings: writeSettingsRecord } =
 const { PUT } = await import("../app/api/settings/[section]/route.ts");
 const { clampThinkingLevel } = await import("@earendil-works/pi-ai");
 
-const native = piModels().getModels("github-copilot")[0]!;
+const native = piModels().getModels("github-copilot").find((m) => clampThinkingLevel(m, "off") !== "off")!;
 const copilot = { provider: "github-copilot-subscription", id: native.id };
 const glm = { provider: "openrouter", id: "z-ai/glm-5.3-flash" };
 
@@ -164,6 +164,9 @@ test("level-only role overrides ride unchecked when the role slot is unset", asy
 test("unchanged saved disconnected role pins survive unrelated agent edits, while new ones reject", async () => {
 	writeSettingsRecord({
 		version: 1,
+		models: {
+			cheap: { model: glm },
+		},
 		agent: {
 			models: {
 				researcher: { model: copilot, thinkingLevel: "high" },
@@ -172,17 +175,18 @@ test("unchanged saved disconnected role pins survive unrelated agent edits, whil
 		},
 	});
 
-	// Toggling a tool or changing thinking on the unchanged disconnected pin succeeds.
+	// Toggling a tool or changing thinking on the unchanged disconnected pin succeeds
+	// and preserves the preference without clamping against the cheap tier slot.
 	const toggleRes = await putAgent({
 		models: {
-			researcher: { model: copilot, thinkingLevel: "minimal" },
+			researcher: { model: copilot, thinkingLevel: "off" },
 		},
 		tools: { research: false },
 	});
 	assert.equal(toggleRes.status, 200, JSON.stringify(await toggleRes.clone().json()));
 	assert.deepEqual(readSettingsRecord()?.agent, {
 		models: {
-			researcher: { model: copilot, thinkingLevel: "minimal" },
+			researcher: { model: copilot, thinkingLevel: "off" },
 		},
 		tools: { research: false },
 	});
@@ -190,7 +194,7 @@ test("unchanged saved disconnected role pins survive unrelated agent edits, whil
 	// Copying the disconnected pin to a different role must still be rejected.
 	const copyRes = await putAgent({
 		models: {
-			researcher: { model: copilot, thinkingLevel: "minimal" },
+			researcher: { model: copilot, thinkingLevel: "off" },
 			auditor: { model: copilot },
 		},
 		tools: { research: false },
@@ -199,17 +203,34 @@ test("unchanged saved disconnected role pins survive unrelated agent edits, whil
 
 	// Reconnecting restores catalog metadata and clamps on the next write.
 	await setConnected(true);
+	const clamped = clampThinkingLevel(native, "off");
+	assert.notEqual(clamped, "off");
 	const reconnectedRes = await putAgent({
 		models: {
-			researcher: { model: copilot, thinkingLevel: "minimal" },
+			researcher: { model: copilot, thinkingLevel: "off" },
 		},
 		tools: { research: false },
 	});
 	assert.equal(reconnectedRes.status, 200);
-	assert.equal(
-		readSettingsRecord()?.agent?.models?.researcher?.thinkingLevel,
-		clampThinkingLevel(native, "minimal"),
-	);
+	assert.equal(readSettingsRecord()?.agent?.models?.researcher?.thinkingLevel, clamped);
+
+	// Once replaced while disconnected, the stale pin cannot be reintroduced.
+	await setConnected(false);
+	const replaceRes = await putAgent({
+		models: {
+			researcher: { model: glm },
+		},
+		tools: { research: false },
+	});
+	assert.equal(replaceRes.status, 200);
+	const reintroduceRes = await putAgent({
+		models: {
+			researcher: { model: copilot },
+		},
+		tools: { research: false },
+	});
+	assert.equal(reintroduceRes.status, 400);
+	assert.deepEqual(readSettingsRecord()?.agent?.models?.researcher, { model: glm });
 });
 
 test("prompt orphan healing and role thinking clamping apply together in one write", async () => {
