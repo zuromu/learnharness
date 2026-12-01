@@ -199,12 +199,32 @@ describe("saveKey / deleteKey (immediate effect, no restart)", () => {
 			assert.ok(!isWritableAuthKey("ANTHROPIC_AUTH_TOKEN"), "anthropic alternates stay env-only");
 		});
 
-		it("delete of a provider key: env + file both cleared", () => {
-			deleteKey("OPENAI_API_KEY");
+		it("delete of a provider key: env + file both cleared and absent status returned", async () => {
+			const deleted = deleteKey("OPENAI_API_KEY");
+			assert.deepEqual(deleted, {
+				id: "OPENAI_API_KEY",
+				info: null,
+				present: false,
+				masked: null,
+				source: "none",
+				shadowedByEnv: false,
+			});
 			assert.equal(process.env.OPENAI_API_KEY, undefined);
 			assert.ok(!("OPENAI_API_KEY" in authStore.authVars()));
-			// cleanup the openrouter save from the guard test too
-			deleteKey("OPENROUTER_API_KEY");
+			// DELETE /api/keys/:id should include the absent status payload even on an idempotent delete.
+			const { DELETE } = await import("../app/api/keys/[id]/route.ts");
+			const response = await DELETE(
+				new Request("http://localhost/api/keys/OPENAI_API_KEY", { method: "DELETE" }),
+				{ params: Promise.resolve({ id: "OPENAI_API_KEY" }) },
+			);
+			assert.equal(response.status, 200);
+			assert.deepEqual(await response.json(), { status: deleted });
+			// cleanup the openrouter save from the guard test too (still owned by real env)
+			const envRow = deleteKey("OPENROUTER_API_KEY");
+			assert.equal(envRow.id, "OPENROUTER_API_KEY");
+			assert.equal(envRow.present, true);
+			assert.equal(envRow.source, "env");
+			assert.equal(envRow.shadowedByEnv, false);
 			assert.ok(!("OPENROUTER_API_KEY" in authStore.authVars()));
 		});
 	});

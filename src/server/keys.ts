@@ -174,7 +174,13 @@ export function resolveKeyStatuses(
 
 /** The GET view: every curated key (present or not) + unknown file vars. */
 export function keyStatuses(): AuthKeyStatus[] {
-	return resolveKeyStatuses(authStore.authVars(), process.env, boot().realEnv, new Set([...AUTH_PROVIDER_ENV_VARS, CUSTOM_PROVIDER.envVar]));
+	const ignoreEnv = envKeysIgnored();
+	return resolveKeyStatuses(
+		authStore.authVars(),
+		ignoreEnv ? {} : process.env,
+		ignoreEnv ? new Set<string>() : boot().realEnv,
+		new Set([...AUTH_PROVIDER_ENV_VARS, CUSTOM_PROVIDER.envVar]),
+	);
 }
 
 /** The live value for one var, env-first (the env-wins rule) — the canonical
@@ -240,7 +246,16 @@ export function deleteKey(id: string): AuthKeyStatus {
 		delete process.env[id];
 		record.fillGap.delete(id);
 	}
-	return keyStatuses().find((s) => s.id === id)!;
+	// Absent model-provider keys are omitted from keyStatuses() so GET /api/keys
+	// stays concise, so return an explicit absent status row when deleted.
+	return keyStatuses().find((s) => s.id === id) ?? {
+		id,
+		info: AUTH_KEYS.find((k) => k.id === id) ?? null,
+		present: false,
+		masked: null,
+		source: "none",
+		shadowedByEnv: false,
+	};
 }
 
 // Reflect the file into the env at first import (idempotent; the module is
