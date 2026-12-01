@@ -37,18 +37,26 @@ function encodeCandidate(buffer, mimeType) {
  * 4. If still too large, progressively reduce dimensions until 1x1
  */
 export async function resizeImageInProcess(inputBytes, mimeType, options) {
-    const opts = { ...DEFAULT_OPTIONS, ...options };
+    const opts = {
+        maxWidth: options?.maxWidth ?? DEFAULT_OPTIONS.maxWidth,
+        maxHeight: options?.maxHeight ?? DEFAULT_OPTIONS.maxHeight,
+        maxBytes: options?.maxBytes ?? DEFAULT_OPTIONS.maxBytes,
+        jpegQuality: options?.jpegQuality ?? DEFAULT_OPTIONS.jpegQuality,
+    };
     const inputBase64Size = Math.ceil(inputBytes.byteLength / 3) * 4;
     const photon = await loadPhoton();
     if (!photon) {
         return null;
     }
+    let rawImage;
     let image;
     try {
-        const rawImage = photon.PhotonImage.new_from_byteslice(inputBytes);
+        rawImage = photon.PhotonImage.new_from_byteslice(inputBytes);
         image = applyExifOrientation(photon, rawImage, inputBytes);
-        if (image !== rawImage)
+        if (image !== rawImage) {
             rawImage.free();
+            rawImage = undefined;
+        }
         const originalWidth = image.get_width();
         const originalHeight = image.get_height();
         const format = mimeType.split("/")[1] ?? "png";
@@ -68,11 +76,11 @@ export async function resizeImageInProcess(inputBytes, mimeType, options) {
         let targetWidth = originalWidth;
         let targetHeight = originalHeight;
         if (targetWidth > opts.maxWidth) {
-            targetHeight = Math.round((targetHeight * opts.maxWidth) / targetWidth);
+            targetHeight = Math.max(1, Math.round((targetHeight * opts.maxWidth) / targetWidth));
             targetWidth = opts.maxWidth;
         }
         if (targetHeight > opts.maxHeight) {
-            targetWidth = Math.round((targetWidth * opts.maxHeight) / targetHeight);
+            targetWidth = Math.max(1, Math.round((targetWidth * opts.maxHeight) / targetHeight));
             targetHeight = opts.maxHeight;
         }
         function tryEncodings(width, height, jpegQualities) {
@@ -123,6 +131,9 @@ export async function resizeImageInProcess(inputBytes, mimeType, options) {
         return null;
     }
     finally {
+        if (rawImage && rawImage !== image) {
+            rawImage.free();
+        }
         if (image) {
             image.free();
         }
