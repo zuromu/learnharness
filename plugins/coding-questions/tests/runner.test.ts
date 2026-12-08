@@ -152,6 +152,23 @@ test("uses normal PATH lookup instead of requiring an absolute program", async (
   assert.equal(result.stdout, "found");
 });
 
+test("finds an executable in a well-known install dir that the app PATH lacks", { skip: process.platform === "win32" }, async (t) => {
+  const f = await fixture(t);
+  const home = await mkdtemp(path.join(f.root, "home-"));
+  const bin = path.join(home, ".local", "bin");
+  await mkdir(bin, { recursive: true });
+  await writeFile(path.join(bin, "lh-runtime-probe"), "#!/bin/sh\nprintf 'found outside PATH'\n", { mode: 0o755 });
+  const savedHome = process.env.HOME;
+  process.env.HOME = home;
+  t.after(() => {
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+  });
+  const result = await runTests({ ...f, tests: { program: "lh-runtime-probe", args: [], code: "" } });
+  assert.equal(result.status, "passed");
+  assert.equal(result.stdout, "found outside PATH");
+});
+
 test("returns nonzero as failed with both streams, not as an exception", async (t) => {
   const f = await fixture(t);
   const result = await runTests({ ...f, tests: nodeTests("process.stdout.write('out'); process.stderr.write('err'); process.exitCode = 23") });

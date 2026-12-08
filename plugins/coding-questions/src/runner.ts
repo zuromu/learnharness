@@ -1,10 +1,93 @@
 import { spawn } from "node:child_process";
+import { accessSync, constants, readdirSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import type { CodingTestResult, CodingTests } from "./test-result.ts";
 
 const TIMEOUT_MS = 30_000;
 const OUTPUT_LIMIT = 64 * 1024;
+// The PATH a GUI launch starts with on macOS and most Linux desktops.
+const SYSTEM_DIRS = new Set(["/usr/bin", "/bin", "/usr/sbin", "/sbin"]);
+
+type ProgramLookup = {
+  env: Record<string, string | undefined>;
+  platform: NodeJS.Platform;
+  homeDir: string;
+  cwd: string;
+  isExecutable: (file: string) => boolean;
+};
+
+function isExecutableFile(file: string): boolean {
+  try {
+    accessSync(file, constants.X_OK);
+    return statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** nvm keeps each installed node under its own version directory; prefer the newest. */
+function nvmBinDirs(homeDir: string): string[] {
+  const root = path.join(homeDir, ".nvm", "versions", "node");
+  let versions: string[];
+  try {
+    versions = readdirSync(root);
+  } catch {
+    return [];
+  }
+  return versions
+    .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+    .map((version) => path.join(root, version, "bin"));
+}
+
+/**
+ * Desktop launches inherit the GUI environment, not the login shell's PATH, so
+ * Homebrew and version-manager runtimes are invisible to child processes. The
+ * well-known dirs mirror src/agent/claude-code/binary.ts for the same reason.
+ */
+function knownPosixDirs(env: ProgramLookup["env"], homeDir: string): string[] {
+  return [
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/home/linuxbrew/.linuxbrew/bin",
+    path.join(homeDir, ".local", "bin"),
+    ...nvmBinDirs(homeDir),
+    path.join(homeDir, ".pyenv", "shims"),
+    path.join(homeDir, ".asdf", "shims"),
+    path.join(homeDir, ".local", "share", "mise", "shims"),
+    path.join(homeDir, ".nix-profile", "bin"),
+    ...(env.USER ? [path.join("/etc/profiles/per-user", env.USER, "bin")] : []),
+    "/run/current-system/sw/bin",
+  ];
+}
+
+/**
+ * Resolve a bare program name like the user's terminal would. Windows keeps
+ * Node's native lookup (PATHEXT, .cmd shims); explicit paths are never rewritten.
+ *
+ * GUI launches inherit only the system PATH (/usr/bin:/bin:/usr/sbin:/sbin), so
+ * a match there is not a user choice: a managed runtime is preferred, matching
+ * a login shell. A match in any other PATH entry keeps the caller's order.
+ */
+export function resolveProgram(program: string, lookup: ProgramLookup = {
+  env: process.env,
+  platform: process.platform,
+  homeDir: os.homedir(),
+  cwd: process.cwd(),
+  isExecutable: isExecutableFile,
+}): string {
+  if (lookup.platform === "win32" || program === "" || program.includes("/")) return program;
+  const pathDirs = (lookup.env.PATH ?? "").split(path.posix.delimiter).filter(Boolean);
+  const fromPath = pathDirs
+    .map((dir) => path.posix.resolve(lookup.cwd, dir, program))
+    .find((candidate) => lookup.isExecutable(candidate));
+  if (fromPath !== undefined && !SYSTEM_DIRS.has(path.posix.dirname(fromPath))) return fromPath;
+  const fromKnown = knownPosixDirs(lookup.env, lookup.homeDir)
+    .map((dir) => path.posix.resolve(lookup.cwd, dir, program))
+    .find((candidate) => lookup.isExecutable(candidate));
+  return fromKnown ?? fromPath ?? program;
+}
 
 function checkAbort(signal?: AbortSignal): void {
   if (signal?.aborted) throw new DOMException("Test run aborted", "AbortError");
@@ -61,7 +144,7 @@ async function observeProcess(
 
   let child;
   try {
-    child = spawn(tests.program, tests.args, {
+    child = spawn(resolveProgram(tests.program), tests.args, {
       cwd,
       shell: false,
       windowsHide: true,
