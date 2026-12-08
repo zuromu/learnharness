@@ -246,6 +246,10 @@ export interface CustomModel {
 	/** Accepts a reasoning effort (thinking). Default false → the only
 	 *  thinking level is "off", exactly like a non-reasoning built-in. */
 	reasoning?: boolean;
+	/** Thinking levels the endpoint advertises, in canonical order and
+	 *  without "off" (which is always available). Absent → pi-ai's default
+	 *  set for a reasoning model. */
+	thinkingLevels?: ThinkingLevel[];
 	/** Context window in tokens, from the endpoint. Absent → the default. */
 	context?: number;
 	/** Max output tokens, from the endpoint. Absent → the default. */
@@ -670,6 +674,19 @@ const THINKING_LEVELS: readonly ThinkingLevel[] = [
 	"max",
 ];
 
+/** Keep only known thinking levels, deduplicated and in canonical order.
+ *  "off" is not an advertised level: it stays available on every model. */
+export function sanitizeThinkingLevels(raw: unknown): ThinkingLevel[] {
+	if (!Array.isArray(raw)) return [];
+	const seen = new Set(
+		raw.filter(
+			(value): value is ThinkingLevel =>
+				typeof value === "string" && value !== "off" && THINKING_LEVELS.includes(value as ThinkingLevel),
+		),
+	);
+	return THINKING_LEVELS.filter((level) => level !== "off" && seen.has(level));
+}
+
 function sanitizeRoleOverride(raw: unknown): RoleModelOverride | undefined {
 	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return undefined;
 	const r = raw as Record<string, unknown>;
@@ -768,6 +785,8 @@ function sanitizeCustomProvider(raw: Record<string, unknown>): CustomProviderSet
 			const model: CustomModel = { id };
 			if (rec.image === true) model.image = true;
 			if (rec.reasoning === true) model.reasoning = true;
+			const thinkingLevels = sanitizeThinkingLevels(rec.thinkingLevels);
+			if (thinkingLevels.length) model.thinkingLevels = thinkingLevels;
 			const context = positiveInt(rec.context);
 			if (context) model.context = context;
 			const maxTokens = positiveInt(rec.maxTokens);

@@ -87,6 +87,21 @@ describe("sanitizeUserSettings — customProvider", () => {
 		});
 		assert.deepEqual(out?.customProvider?.models, [{ id: "thinker", reasoning: true }, { id: "plain" }]);
 	});
+	it("keeps an advertised thinking-level list in canonical order and drops junk", () => {
+		const out = sanitizeUserSettings({
+			customProvider: {
+				baseUrl: "https://h/v1",
+				models: [
+					{ id: "router", thinkingLevels: ["max", "low", "bogus", "off", 1, "low", "xhigh"] },
+					{ id: "plain", thinkingLevels: "low" },
+				],
+			},
+		});
+		assert.deepEqual(out?.customProvider?.models, [
+			{ id: "router", thinkingLevels: ["low", "xhigh", "max"] },
+			{ id: "plain" },
+		]);
+	});
 });
 
 // ─── per-model pins: the read side + THE prune law ───────────────────────────
@@ -279,6 +294,22 @@ describe("buildOpenAiCompatibleProvider / syncCustomProvider", () => {
 		assert.equal(plain!.reasoning, false);
 		assert.deepEqual(getSupportedThinkingLevels(plain!), ["off"]);
 	});
+	it("advertised thinking levels narrow the picker to what the endpoint accepts", () => {
+		const provider = buildOpenAiCompatibleProvider({
+			baseUrl: "http://h/v1",
+			models: [{ id: "router", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh", "max"] }],
+		});
+		const [router] = provider.getModels();
+		assert.deepEqual(getSupportedThinkingLevels(router!), ["off", "low", "medium", "high", "xhigh", "max"]);
+	});
+	it("a reasoning:false pin drops the advertised level map too", () => {
+		const provider = buildOpenAiCompatibleProvider({
+			baseUrl: "http://h/v1",
+			models: [{ id: "router", reasoning: true, thinkingLevels: ["low", "xhigh"] }],
+			overrides: { router: { reasoning: false } },
+		});
+		assert.deepEqual(getSupportedThinkingLevels(provider.getModels()[0]!), ["off"]);
+	});
 
 	it("registers the native provider in the shared collection", () => {
 		piModels().setProvider(buildOpenAiCompatibleProvider({ baseUrl: "http://h/v1", models: [{ id: "live" }] }));
@@ -449,6 +480,33 @@ describe("discoverModels", () => {
 		assert.equal(byId["thinking-flag"], true);
 		assert.equal(byId["cap-reasoner"], true);
 		assert.equal(byId["deepseek-r1-distill"], false, "name guessing would risk sending reasoning_effort to a server that rejects it");
+	});
+
+	it("reads thinking_levels and object capabilities from the endpoint", async () => {
+		stubFetch(() => ({
+			status: 200,
+			body: {
+				data: [
+					{ id: "router", capabilities: { reasoning: true }, thinking_levels: ["low", "medium", "high", "xhigh", "max"] },
+					{ id: "object-cap", capabilities: { reasoning: true } },
+					{ id: "levels-only", thinking_levels: ["max", "low", "off", "bogus"] },
+					{ id: "junk-levels", thinking_levels: ["bogus", 1] },
+					{ id: "plain" },
+				],
+			},
+		}));
+		const r = await discoverModels("http://h/v1");
+		assert.ok(r.ok);
+		const byId = Object.fromEntries(r.models.map((m) => [m.id, m]));
+		assert.deepEqual(byId["router"], {
+			id: "router",
+			reasoning: true,
+			thinkingLevels: ["low", "medium", "high", "xhigh", "max"],
+		});
+		assert.deepEqual(byId["object-cap"], { id: "object-cap", reasoning: true });
+		assert.deepEqual(byId["levels-only"], { id: "levels-only", reasoning: true, thinkingLevels: ["low", "max"] });
+		assert.deepEqual(byId["junk-levels"], { id: "junk-levels" });
+		assert.deepEqual(byId["plain"], { id: "plain" });
 	});
 
 	it("guards the scheme before any fetch", async () => {

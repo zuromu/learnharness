@@ -5,7 +5,8 @@
  * local servers work via a placeholder key resolved at request time.
  */
 
-import { createProvider, type Api, type Model, type Provider } from "@earendil-works/pi-ai";
+import { createProvider, type Api, type Model, type Provider, type ThinkingLevelMap } from "@earendil-works/pi-ai";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { configureProviderSource, piModels } from "../agent/models.ts";
 import { readSettings } from "../store/settings.ts";
@@ -18,6 +19,7 @@ import {
 	CUSTOM_MODEL_DEFAULT_MAX_TOKENS,
 	customProviderUsable,
 	normalizeBaseUrl,
+	sanitizeThinkingLevels,
 	type CustomModel,
 	type CustomModelOverride,
 } from "../core/settings.ts";
@@ -57,6 +59,19 @@ export function customProviderAvailable(): boolean {
 	return piModels().getProvider(CUSTOM_PROVIDER.id) !== undefined;
 }
 
+/** The pi-ai effort map for an endpoint's advertised levels: each listed
+ *  level maps to itself, every other level to null (unsupported), so the
+ *  picker offers exactly what the endpoint accepts. "off" stays unmapped and
+ *  therefore available. */
+function advertisedThinkingLevelMap(levels: readonly ThinkingLevel[]): ThinkingLevelMap {
+	const advertised = new Set(levels);
+	const map: ThinkingLevelMap = {};
+	for (const level of ["minimal", "low", "medium", "high", "xhigh", "max"] as const) {
+		map[level] = advertised.has(level) ? level : null;
+	}
+	return map;
+}
+
 /** Map a discovered model to a pi-ai entry: image→input, reasoning→thinking
  *  levels, context/maxTokens→limits. Resolution ladder (owner, 2026-10-27):
  *  the user's pin wins, then the endpoint's own metadata, then the compiled
@@ -68,17 +83,20 @@ function toPiModel(
 	overrides: Record<string, CustomModelOverride>,
 ): Model<Api> {
 	const pin = overrides[model.id];
+	const reasoning = pin?.reasoning ?? Boolean(model.reasoning);
+	// Pin wins; else detected from the endpoint's metadata (see
+	// detectReasoning). true makes pi-ai offer the standard levels and send
+	// reasoning_effort on the wire; no thinkingLevelMap → the default
+	// off/minimal/low/medium/high set.
+	const thinkingLevels = reasoning ? model.thinkingLevels : undefined;
 	return {
 		id: model.id,
 		name: model.id,
 		api: "openai-completions",
 		provider: CUSTOM_PROVIDER.id,
 		baseUrl,
-		// Pin wins; else detected from the endpoint's metadata (see
-		// detectReasoning). true makes pi-ai offer the standard levels and send
-		// reasoning_effort on the wire; no thinkingLevelMap → the default
-		// off/minimal/low/medium/high set.
-		reasoning: pin?.reasoning ?? Boolean(model.reasoning),
+		reasoning,
+		...(thinkingLevels?.length ? { thinkingLevelMap: advertisedThinkingLevelMap(thinkingLevels) } : {}),
 		input: model.image ? ["text", "image"] : ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: pin?.context ?? model.context ?? CUSTOM_MODEL_DEFAULT_CONTEXT_WINDOW,
@@ -202,6 +220,9 @@ function detectReasoning(row: Record<string, unknown>): boolean {
 		if (row[key] === true) return true;
 	}
 	const architecture = isRecord(row.architecture) ? row.architecture : undefined;
+	// Some servers describe capabilities as an object (9Router:
+	// {reasoning: true}) rather than a list.
+	if (isRecord(row.capabilities) && row.capabilities.reasoning === true) return true;
 	const candidates = [row.supported_parameters, row.capabilities, row.tags, architecture?.output_modalities];
 	return candidates.some(
 		(list) =>
@@ -243,7 +264,13 @@ function extractModels(body: unknown): CustomModel[] | null {
 		if (isRecord(row) && typeof row.id === "string" && row.id.trim()) {
 			const model: CustomModel = { id: row.id };
 			if (detectImage(row)) model.image = true;
-			if (detectReasoning(row)) model.reasoning = true;
+			// An advertised level list is the strongest reasoning signal: it
+			// also says which levels the endpoint accepts.
+			const thinkingLevels = sanitizeThinkingLevels(row.thinking_levels);
+			if (thinkingLevels.length) {
+				model.reasoning = true;
+				model.thinkingLevels = thinkingLevels;
+			} else if (detectReasoning(row)) model.reasoning = true;
 			const limit = isRecord(row.limit) ? row.limit : {};
 			const context =
 				firstPositive(row, CONTEXT_KEYS) ??
