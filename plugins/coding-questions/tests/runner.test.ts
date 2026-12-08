@@ -145,6 +145,31 @@ test("passes argv literally with no shell expansion and inherits environment", a
   assert.equal(actual.home, process.env.HOME);
 });
 
+test("resolves a bare program through the login shell PATH before the application PATH", async (t) => {
+  const f = await fixture(t);
+  const root = await mkdtemp(path.join(os.tmpdir(), "coding-runner-shell-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const appBin = path.join(root, "app-bin"), shellBin = path.join(root, "shell-bin");
+  await mkdir(appBin);
+  await mkdir(shellBin);
+  // The same runtime name in both places: the issue's Apple Python 3.9 vs
+  // Homebrew Python case. The login shell's PATH must win.
+  await writeFile(path.join(appBin, "lh-shadowed-runtime"), "#!/bin/sh\nprintf 'application path'\n", { mode: 0o755 });
+  await writeFile(path.join(shellBin, "lh-shadowed-runtime"), "#!/bin/sh\nprintf 'login shell path'\n", { mode: 0o755 });
+  const shell = path.join(root, "lh-fake-shell");
+  await writeFile(shell, `#!/bin/sh\nPATH="${shellBin}" exec /usr/bin/env\n`, { mode: 0o755 });
+  const saved = { SHELL: process.env.SHELL, PATH: process.env.PATH };
+  process.env.SHELL = shell;
+  process.env.PATH = appBin;
+  t.after(() => {
+    if (saved.SHELL === undefined) delete process.env.SHELL; else process.env.SHELL = saved.SHELL;
+    if (saved.PATH === undefined) delete process.env.PATH; else process.env.PATH = saved.PATH;
+  });
+  const result = await runTests({ ...f, tests: { program: "lh-shadowed-runtime", args: [], code: "" } });
+  assert.equal(result.status, "passed");
+  assert.equal(result.stdout, "login shell path");
+});
+
 test("uses normal PATH lookup instead of requiring an absolute program", async (t) => {
   const f = await fixture(t);
   const result = await runTests({ ...f, tests: { program: path.basename(process.execPath), args: ["-e", "process.stdout.write('found')"], code: "" } });

@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { resolveExecutable } from "./shell-path.ts";
 import type { CodingTestResult, CodingTests } from "./test-result.ts";
 
 const TIMEOUT_MS = 30_000;
@@ -61,7 +62,7 @@ async function observeProcess(
 
   let child;
   try {
-    child = spawn(tests.program, tests.args, {
+    child = spawn(resolveExecutable(tests.program), tests.args, {
       cwd,
       shell: false,
       windowsHide: true,
