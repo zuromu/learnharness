@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -91,11 +92,67 @@ function isExecutableFile(filePath: string): boolean {
 	}
 }
 
-export function getClaudeBinary(): string | null {
-	return resolveClaudeBinary({
-		env: process.env,
-		platform: process.platform,
-		homeDir: os.homedir(),
-		isExecutable: isExecutableFile,
-	});
+/**
+ * The PATH entries a login shell would give the user.
+ *
+ * A desktop launch can inherit a minimal PATH, so a CLI installed by the
+ * user's shell configuration is invisible even though it works in a terminal.
+ * Startup files may print banners, so the last line that looks like a PATH wins.
+ */
+export function parseLoginShellPath(output: string, delimiter = ":"): string[] {
+	const line = output
+		.split(/\r?\n/)
+		.map((entry) => entry.trim())
+		.filter((entry) => entry.includes(delimiter))
+		.pop();
+	return line ? [...new Set(line.split(delimiter).filter(Boolean))] : [];
+}
+
+function readLoginShellPath(): string[] {
+	if (process.platform === "win32") return [];
+	try {
+		const output = execFileSync(process.env.SHELL ?? "/bin/sh", ["-ilc", "printenv PATH"], {
+			encoding: "utf8", env: process.env, stdio: ["ignore", "pipe", "ignore"],
+			timeout: 5_000, killSignal: "SIGKILL",
+		});
+		return parseLoginShellPath(output);
+	} catch {
+		return [];
+	}
+}
+
+let cachedLoginShellPath: string[] | undefined;
+
+function loginShellPath(): string[] {
+	if (cachedLoginShellPath === undefined) cachedLoginShellPath = readLoginShellPath();
+	return cachedLoginShellPath;
+}
+
+/** Retry with the login shell's PATH only when the process PATH misses. */
+function resolveClaudeBinaryWithLoginPath(lookup: BinaryLookup, readLoginPath: () => string[]): string | null {
+	const direct = resolveClaudeBinary(lookup);
+	if (direct) return direct;
+	const loginDirs = readLoginPath().filter(Boolean);
+	if (loginDirs.length === 0) return null;
+	const delimiter = lookup.platform === "win32" ? path.win32.delimiter : path.posix.delimiter;
+	const processDirs = (lookup.env.PATH ?? "").split(delimiter).filter(Boolean);
+	const merged = [...new Set([...loginDirs, ...processDirs])].join(delimiter);
+	return resolveClaudeBinary({ ...lookup, env: { ...lookup.env, PATH: merged } });
+}
+
+type ClaudeBinaryDeps = {
+	env?: Record<string, string | undefined>;
+	platform?: NodeJS.Platform;
+	homeDir?: string;
+	isExecutable?: (path: string) => boolean;
+	readLoginPath?: () => string[];
+};
+
+export function getClaudeBinary(deps: ClaudeBinaryDeps = {}): string | null {
+	return resolveClaudeBinaryWithLoginPath({
+		env: deps.env ?? process.env,
+		platform: deps.platform ?? process.platform,
+		homeDir: deps.homeDir ?? os.homedir(),
+		isExecutable: deps.isExecutable ?? isExecutableFile,
+	}, deps.readLoginPath ?? loginShellPath);
 }
