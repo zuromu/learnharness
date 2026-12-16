@@ -224,9 +224,8 @@ export function useDictation({ append, destination = "primary", disabled = false
 		const gen = genRef.current;
 		const session = sessionRef.current;
 		const worklet = workletRef.current;
-		stopMic();
 		// A pending permission/setup with no capture graph has no audio to keep.
-		if (!session || !worklet) { cleanup(); return; }
+		if (!session || !worklet) { stopMic(); cleanup(); return; }
 		// Drain messages already posted by the worklet and its final short frame.
 		// Cancel releases the flush waiter too, but the generation is then stale.
 		const finish = () => {
@@ -235,12 +234,17 @@ export function useDictation({ append, destination = "primary", disabled = false
 			worklet.disconnect(); workletRef.current = null;
 			session.finish();
 		};
-		if (typeof worklet.port.postMessage !== "function") { finish(); return; }
+		if (typeof worklet.port.postMessage !== "function") { stopMic(); finish(); return; }
 		const timer = setTimeout(() => {
-			if (gen === genRef.current) cleanup("", { error: new Error("Could not finish audio capture") });
+			// The worklet never acknowledged: close normally with the finals
+			// Deepgram already delivered instead of discarding them.
+			if (gen === genRef.current) finish();
 		}, 1000);
 		flushRef.current = () => { clearTimeout(timer); finish(); };
+		// Flush while the graph is still live: on some platforms stopping the
+		// tracks first means the worklet never answers the flush.
 		worklet.port.postMessage({ type: "flush" });
+		stopMic();
 	}, [cleanup, setPhase, stopMic]);
 
 	const start = useCallback(async (destination?: DictationDestination) => {

@@ -41,11 +41,15 @@ class AudioGraph {
 }
 class Worklet {
 	static current: Worklet;
+	static replyToFlush = true;
+	static onFlush: (() => void) | undefined;
 	constructor() { Worklet.current = this; }
 	port = {
 		onmessage: (_event: { data: unknown }) => {},
 		postMessage: (message: { type: string }) => {
 			if (message.type === "flush") {
+				Worklet.onFlush?.();
+				if (!Worklet.replyToFlush) return;
 				this.audio(new Int16Array([9]));
 				this.port.onmessage({ data: { type: "flushed" } });
 			}
@@ -75,12 +79,15 @@ async function fixture(language: "pl" | "en" = "pl", delayedRead?: Promise<Respo
 		active: false,
 		captures: 0,
 		stops: 0,
+		stopsAtFlush: undefined as number | undefined,
 		appends: [] as string[],
 		claimed: undefined as ((text: string) => void) | undefined,
 	};
 	let initialRead = delayedRead;
 	if (initialRead) void initialRead.then(() => { initialRead = undefined; });
 	Socket.all = [];
+	Worklet.replyToFlush = true;
+	Worklet.onFlush = () => { state.stopsAtFlush = state.stops; };
 	const previous = new Map<string, PropertyDescriptor | undefined>();
 	for (const [key, value] of Object.entries({
 		React, window: dom.window, document: dom.document, CustomEvent: dom.window.CustomEvent,
@@ -242,6 +249,33 @@ test("recording rechecks routing without a window-local settings signal", async 
 	assert.equal(f.state.uploads[0]?.url, "/api/stt/transcribe/parakeet");
 	await act(async () => { f.state.batch.resolve(Response.json({ text: "local speech" })); });
 	assert.deepEqual(f.state.appends, ["local speech"]);
+});
+
+test("flush is posted while the microphone graph is still live", async () => {
+	const f = await fixture(); await f.mount();
+	await act(async () => { f.dictation.toggle(); });
+	const socket = Socket.all[0]!;
+	await act(async () => { socket.open(); socket.final("tail"); });
+	await act(async () => { f.dictation.stop(); });
+	assert.equal(f.state.stopsAtFlush, 0, "the worklet must be asked to flush before its input is stopped");
+	await act(async () => { socket.end(); });
+	assert.deepEqual(f.state.appends, ["tail"]);
+});
+
+test("a worklet that never acknowledges the flush keeps the finalized words", async () => {
+	const f = await fixture();
+	Worklet.replyToFlush = false;
+	await f.mount();
+	await act(async () => { f.dictation.toggle(); });
+	const socket = Socket.all[0]!;
+	await act(async () => { socket.open(); socket.final("kept words"); });
+	await act(async () => { f.dictation.stop(); });
+	assert.equal(f.dictation.phase, "stopping");
+	await act(async () => { await new Promise(resolve => setTimeout(resolve, 1200)); });
+	assert.equal(f.dictation.error, null, "a missing flush reply must not discard the transcript");
+	assert.equal(socket.sent.at(-1), JSON.stringify({ type: "CloseStream" }));
+	await act(async () => { socket.end(); });
+	assert.deepEqual(f.state.appends, ["kept words"]);
 });
 
 test("removing a legacy Deepgram key in another window leaves no engine selected", async () => {
