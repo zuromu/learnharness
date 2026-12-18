@@ -706,9 +706,16 @@ export function toLlmMessages(messages: readonly AgentMessage[]): Message[] {
 	const out: Message[] = [];
 	if (leading) out.push(leading);
 	if (head) out.push(head);
+	// A result whose call fell behind the cut (a dismissal appended after
+	// compaction for a question posed before it) must not ride alone: the
+	// wire may never carry a function_call_output without its function_call.
+	// Only enforced when a cut actually applies, so the uncut projection keeps
+	// passing history through verbatim.
+	const emittedCallIds = new Set<string>();
 	for (let i = leading ? Math.max(start, 1) : start; i < messages.length; i++) {
 		const m = messages[i]!;
 		const role = (m as { role?: string }).role;
+		if (head !== null && role === "toolResult" && !emittedCallIds.has((m as ToolResultMessage).toolCallId)) continue;
 		if (role === "custom") {
 			const marker = m as LhMarkerMessage;
 			// UI-only markers: plan blocks, and problem dismissals (the
@@ -740,6 +747,9 @@ export function toLlmMessages(messages: readonly AgentMessage[]): Message[] {
 		// adding results for their unexecuted calls would leave orphans.
 		if (role === "assistant") {
 			const assistant = m as AssistantMessage;
+			for (const block of assistant.content) {
+				if (block.type === "toolCall") emittedCallIds.add(block.id);
+			}
 			if (assistant.stopReason === "error" || assistant.stopReason === "aborted") continue;
 			const calls = assistant.content.filter((b) => b.type === "toolCall");
 			if (calls.length === 0) continue;

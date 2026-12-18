@@ -392,6 +392,31 @@ describe("toLlmMessages honors the cut", () => {
 		assert.ok(synthesis, "the dangling kept call is synthesized, not stranded");
 	});
 
+	it("drops a tool result whose call fell behind the cut (no orphan function_call_output on the wire)", () => {
+		const cutCall = assistantWithCall("a0", "call_cut");
+		const kept = newUserMessage("after the cut");
+		kept.id = "m2";
+		const marker = newCompactionMarker("S", { firstKeptMessageId: "m2", tokensBefore: 1, at: "t" });
+		const dismissal = {
+			...resultFor("call_cut", "question dismissed"),
+			details: { kind: "plugin-question-cancelled", reason: "dismissed" },
+		} as LhMessage;
+		const out = toLlmMessages([cutCall, marker, kept, dismissal] as never);
+		assert.ok(!out.some((m) => (m as never as { toolCallId?: string }).toolCallId === "call_cut"), "the orphan result never reaches the wire");
+		assert.ok(!JSON.stringify(out).includes("question dismissed"));
+	});
+
+	it("keeps a retained-tail question's dismissal result (its call still rides)", () => {
+		const keptCall = assistantWithCall("a1", "call_kept");
+		const marker = newCompactionMarker("S", { firstKeptMessageId: "a1", tokensBefore: 1, at: "t" });
+		const dismissal = {
+			...resultFor("call_kept", "dismissed"),
+			details: { kind: "plugin-question-cancelled", reason: "dismissed" },
+		} as LhMessage;
+		const out = toLlmMessages([big("m0"), marker, keptCall, dismissal] as never);
+		assert.ok(out.some((m) => (m as never as { toolCallId?: string }).toolCallId === "call_kept"), "the retained dismissal still reaches the model");
+	});
+
 	it("a corrupt cut (missing kept id) degrades honestly: everything renders, marker text included once", () => {
 		const marker = newCompactionMarker("S", { firstKeptMessageId: "zzz", tokensBefore: 1, at: "t" });
 		const out = toLlmMessages([newUserMessage("a"), marker, newUserMessage("b")] as never);
