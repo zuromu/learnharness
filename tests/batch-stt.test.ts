@@ -207,6 +207,22 @@ test("reject empty, odd, oversized, or non-PCM bodies; stream cap works without 
 	assert.equal(cancelled, true);
 });
 
+test("custom transcription strips the Qwen3-ASR language wrapper; other engines keep text verbatim", async () => {
+	const wrapped = "language Russian<asr_text>Привет";
+	for (const config of [custom, { ...defaults, engine: "groq" } as const]) {
+		writeSettings({ version: 1, dictation: config });
+		const res = await batchTranscriptionPost(recording(config), config.engine, deps(async () => Response.json({ text: wrapped })));
+		assert.equal(res.status, 200);
+		assert.deepEqual(await res.json(), { text: config.engine === "custom" ? "Привет" : wrapped });
+	}
+	// A wrapper without a detected language, and text that merely starts with the word, are handled narrowly.
+	for (const [upstream, expected] of [["language <asr_text>Hallo", "Hallo"], ["language model output", "language model output"]] as const) {
+		writeSettings({ version: 1, dictation: custom });
+		const res = await batchTranscriptionPost(recording(custom), "custom", deps(async () => Response.json({ text: upstream })));
+		assert.deepEqual(await res.json(), { text: expected });
+	}
+});
+
 test("missing cloud key fails closed; malformed, oversized and upstream rejected responses never expose raw error", async () => {
 	fs.writeFileSync(authFile, "{}");
 	assert.equal((await batchTranscriptionPost(recording(), "openai", deps())).status, 503);

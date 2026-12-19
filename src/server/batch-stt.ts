@@ -16,6 +16,7 @@ const OPENAI_ERROR_LIMIT = 16 * 1024;
 const response = (body: object, status = 200) => Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
 const failure = (message: string, status = 400) => response({ message }, status);
 const stale = () => failure("Dictation settings changed during recording. Record again with the current settings.", 409);
+const QWEN_ASR_WRAPPER = /^language [^<]*<asr_text>/;
 
 function recordingConfig(request: Request): Config | undefined {
 	const header = request.headers.get("x-dictation-config");
@@ -185,7 +186,11 @@ export async function batchTranscriptionPost(request: Request, engine: string, d
 		}
 		const result = JSON.parse(new TextDecoder().decode(await readBytes(upstream, RESPONSE_LIMIT, signal))) as { text?: unknown } | null;
 		if (!result || typeof result.text !== "string") return failure(`${label} returned an invalid transcription.`, 502);
-		return response({ text: result.text });
+		// Qwen3-ASR served by a local OpenAI-compatible server prefixes the
+		// transcript with `language <name><asr_text>`. Only a custom endpoint can
+		// be such a server, so strip the wrapper there and keep the hosted
+		// providers' text verbatim.
+		return response({ text: engine === "custom" ? result.text.replace(QWEN_ASR_WRAPPER, "") : result.text });
 	} catch {
 		if (request.signal.aborted) return failure("Dictation cancelled.", 499);
 		if (signal.aborted) return failure("Transcription timed out.", 504);
