@@ -90,10 +90,28 @@ describe("the fresh-user switch (boot under LH_IGNORE_ENV_KEYS=1)", () => {
 		// A stray consumer re-sets an env key AFTER boot: the seam still
 		// ignores it (the deletion is boot-time; the read guard is live).
 		process.env.OPENROUTER_API_KEY = "sk-or-reintroduced-late";
+		process.env.DEEPGRAM_API_KEY = "dg-reintroduced-late-12345";
+		process.env.OPENAI_API_KEY = "sk-openai-reintroduced-9999";
 		try {
 			assert.equal(keyValue("OPENROUTER_API_KEY"), undefined, "reintroduced env key stays invisible to the seam");
+			assert.equal(
+				keyStatuses().some((row) => row.id === "OPENROUTER_API_KEY"),
+				false,
+				"reintroduced provider env key stays absent from keyStatuses",
+			);
+			const deepgram = keyStatuses().find((row) => row.id === "DEEPGRAM_API_KEY");
+			assert.ok(deepgram);
+			assert.equal(deepgram.present, false, "reintroduced curated env key stays absent in keyStatuses");
+			assert.equal(deepgram.source, "none");
+			const openai = keyStatuses().find((row) => row.id === "OPENAI_API_KEY");
+			assert.ok(openai);
+			assert.equal(openai.masked, "…resh (24 chars)", "reintroduced env override does not mask over the file value");
+			assert.equal(openai.source, "file");
+			assert.equal(openai.shadowedByEnv, false);
 		} finally {
 			delete process.env.OPENROUTER_API_KEY;
+			delete process.env.DEEPGRAM_API_KEY;
+			process.env.OPENAI_API_KEY = "sk-file-fresh-file-fresh";
 		}
 	});
 
@@ -131,7 +149,15 @@ describe("the fresh-user switch (boot under LH_IGNORE_ENV_KEYS=1)", () => {
 		const row = keyStatuses().find((r) => r.id === "ZAI_API_KEY");
 		assert.equal(row!.source, "file", "the status honestly reports the file as the source");
 		// and DELETE removes both (fill-gap semantics hold under the switch)
-		deleteKey("ZAI_API_KEY");
+		const deleted = deleteKey("ZAI_API_KEY");
+		assert.deepEqual(deleted, {
+			id: "ZAI_API_KEY",
+			info: null,
+			present: false,
+			masked: null,
+			source: "none",
+			shadowedByEnv: false,
+		});
 		assert.equal(process.env.ZAI_API_KEY, undefined);
 		assert.equal(authStore.authVars().ZAI_API_KEY, undefined);
 	});
