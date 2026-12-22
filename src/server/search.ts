@@ -26,6 +26,19 @@ import { effectiveSettings } from "./stores.ts";
 /** The wire-callable shape the adapters close over (tests inject a stub). */
 type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
 
+const SEARCH_TIMEOUT_MS = 30_000;
+
+function searchSignal(signal?: AbortSignal): AbortSignal {
+	const timeout = AbortSignal.timeout(SEARCH_TIMEOUT_MS);
+	return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+async function cancelIfAborted(resp: Response, signal?: AbortSignal): Promise<void> {
+	if (!signal?.aborted) return;
+	await resp.body?.cancel().catch(() => undefined);
+	signal.throwIfAborted();
+}
+
 /** Tavily: POST https://api.tavily.com/search — Bearer auth in the
  *  Authorization header (the current documented scheme; the legacy
  *  api_key-in-body form is retired), query + max_results (0–20) in the
@@ -35,7 +48,8 @@ type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
 export function tavilyProvider(apiKey: string, fetchFn: FetchLike = fetch): SearchProvider {
 	return {
 		id: "tavily",
-		async search(query: string, count: number): Promise<SearchHit[]> {
+		async search(query: string, count: number, signal?: AbortSignal): Promise<SearchHit[]> {
+			signal?.throwIfAborted();
 			const resp = await fetchFn("https://api.tavily.com/search", {
 				method: "POST",
 				headers: {
@@ -43,10 +57,12 @@ export function tavilyProvider(apiKey: string, fetchFn: FetchLike = fetch): Sear
 					authorization: `Bearer ${apiKey}`,
 				},
 				body: JSON.stringify({ query, max_results: Math.min(count, 20) }),
-				signal: AbortSignal.timeout(30_000),
+				signal: searchSignal(signal),
 			});
+			await cancelIfAborted(resp, signal);
 			if (!resp.ok) {
 				const body = await resp.text();
+				signal?.throwIfAborted();
 				// Their error body is {detail: {error: "…"}} — surface the
 				// message when present, else the raw slice.
 				let detail = body.slice(0, 200);
@@ -61,6 +77,7 @@ export function tavilyProvider(apiKey: string, fetchFn: FetchLike = fetch): Sear
 			const data = (await resp.json()) as {
 				results?: Array<{ title?: string; url?: string; content?: string }>;
 			};
+			signal?.throwIfAborted();
 			return (data.results ?? [])
 				.filter((r) => typeof r.url === "string" && r.url)
 				.map((r) => ({
@@ -79,7 +96,8 @@ export function tavilyProvider(apiKey: string, fetchFn: FetchLike = fetch): Sear
 export function braveProvider(apiKey: string, fetchFn: FetchLike = fetch): SearchProvider {
 	return {
 		id: "brave",
-		async search(query: string, count: number): Promise<SearchHit[]> {
+		async search(query: string, count: number, signal?: AbortSignal): Promise<SearchHit[]> {
+			signal?.throwIfAborted();
 			const url = new URL("https://api.search.brave.com/res/v1/web/search");
 			url.searchParams.set("q", query);
 			url.searchParams.set("count", String(Math.min(count, 20)));
@@ -88,15 +106,18 @@ export function braveProvider(apiKey: string, fetchFn: FetchLike = fetch): Searc
 					accept: "application/json",
 					"x-subscription-token": apiKey,
 				},
-				signal: AbortSignal.timeout(30_000),
+				signal: searchSignal(signal),
 			});
+			await cancelIfAborted(resp, signal);
 			if (!resp.ok) {
 				const body = await resp.text();
+				signal?.throwIfAborted();
 				throw new Error(`Brave search API ${resp.status}: ${body.slice(0, 200)}`);
 			}
 			const data = (await resp.json()) as {
 				web?: { results?: Array<{ title?: string; url?: string; description?: string }> };
 			};
+			signal?.throwIfAborted();
 			return (data.web?.results ?? [])
 				.filter((r) => typeof r.url === "string" && r.url)
 				.map((r) => ({
@@ -109,10 +130,13 @@ export function braveProvider(apiKey: string, fetchFn: FetchLike = fetch): Searc
 }
 
 /** Invalid JSON must not echo provider response bodies into tool results. */
-async function searchJson(response: Response, label: string): Promise<unknown> {
+async function searchJson(response: Response, label: string, signal?: AbortSignal): Promise<unknown> {
 	try {
-		return await response.json();
-	} catch {
+		const data = await response.json();
+		signal?.throwIfAborted();
+		return data;
+	} catch (error) {
+		if (signal?.aborted) throw error;
 		throw new Error(`${label} search API returned an invalid response`);
 	}
 }
@@ -123,15 +147,20 @@ async function searchJson(response: Response, label: string): Promise<unknown> {
 export function exaProvider(apiKey: string, fetchFn: FetchLike = fetch): SearchProvider {
 	return {
 		id: "exa",
-		async search(query: string, count: number): Promise<SearchHit[]> {
+		async search(query: string, count: number, signal?: AbortSignal): Promise<SearchHit[]> {
+			signal?.throwIfAborted();
 			const resp = await fetchFn("https://api.exa.ai/search", {
 				method: "POST",
 				headers: { "content-type": "application/json", "x-api-key": apiKey },
 				body: JSON.stringify({ query, type: "auto", numResults: Math.min(100, Math.max(1, Math.floor(count))), contents: { highlights: true } }),
-				signal: AbortSignal.timeout(30_000),
+				signal: searchSignal(signal),
 			});
-			if (!resp.ok) throw new Error(`Exa search API ${resp.status}`);
-			const data = await searchJson(resp, "Exa");
+			await cancelIfAborted(resp, signal);
+			if (!resp.ok) {
+				await resp.body?.cancel().catch(() => undefined);
+				throw new Error(`Exa search API ${resp.status}`);
+			}
+			const data = await searchJson(resp, "Exa", signal);
 			if (!data || typeof data !== "object" || !Array.isArray((data as { results?: unknown }).results)) {
 				throw new Error("Exa search API returned an invalid response");
 			}
@@ -157,7 +186,8 @@ export function exaProvider(apiKey: string, fetchFn: FetchLike = fetch): SearchP
 export function firecrawlProvider(apiKey: string, fetchFn: FetchLike = fetch): SearchProvider {
 	return {
 		id: "firecrawl",
-		async search(query: string, count: number): Promise<SearchHit[]> {
+		async search(query: string, count: number, signal?: AbortSignal): Promise<SearchHit[]> {
+			signal?.throwIfAborted();
 			const resp = await fetchFn("https://api.firecrawl.dev/v2/search", {
 				method: "POST",
 				headers: {
@@ -165,10 +195,14 @@ export function firecrawlProvider(apiKey: string, fetchFn: FetchLike = fetch): S
 					authorization: `Bearer ${apiKey}`,
 				},
 				body: JSON.stringify({ query, limit: Math.min(100, Math.max(1, Math.floor(count))) }),
-				signal: AbortSignal.timeout(30_000),
+				signal: searchSignal(signal),
 			});
-			if (!resp.ok) throw new Error(`Firecrawl search API ${resp.status}`);
-			const data = await searchJson(resp, "Firecrawl");
+			await cancelIfAborted(resp, signal);
+			if (!resp.ok) {
+				await resp.body?.cancel().catch(() => undefined);
+				throw new Error(`Firecrawl search API ${resp.status}`);
+			}
+			const data = await searchJson(resp, "Firecrawl", signal);
 			if (!data || typeof data !== "object" || (data as { success?: unknown }).success !== true) {
 				throw new Error("Firecrawl search API returned an invalid response");
 			}
@@ -190,15 +224,20 @@ export function firecrawlProvider(apiKey: string, fetchFn: FetchLike = fetch): S
 export function ollamaProvider(apiKey: string, fetchFn: FetchLike = fetch): SearchProvider {
 	return {
 		id: "ollama",
-		async search(query: string, count: number): Promise<SearchHit[]> {
+		async search(query: string, count: number, signal?: AbortSignal): Promise<SearchHit[]> {
+			signal?.throwIfAborted();
 			const resp = await fetchFn("https://ollama.com/api/web_search", {
 				method: "POST",
 				headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
 				body: JSON.stringify({ query, max_results: Math.min(10, Math.max(1, Math.floor(count))) }),
-				signal: AbortSignal.timeout(30_000),
+				signal: searchSignal(signal),
 			});
-			if (!resp.ok) throw new Error(`Ollama search API ${resp.status}`);
-			const data = await searchJson(resp, "Ollama");
+			await cancelIfAborted(resp, signal);
+			if (!resp.ok) {
+				await resp.body?.cancel().catch(() => undefined);
+				throw new Error(`Ollama search API ${resp.status}`);
+			}
+			const data = await searchJson(resp, "Ollama", signal);
 			if (!data || typeof data !== "object" || !Array.isArray((data as { results?: unknown }).results)) {
 				throw new Error("Ollama search API returned an invalid response");
 			}

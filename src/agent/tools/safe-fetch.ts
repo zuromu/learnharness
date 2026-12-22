@@ -108,24 +108,40 @@ export async function safeFetch(url: string, init: RequestInit = {}, dispatcher:
 /** Read a response body of at most `limit` bytes, or throw `tooLarge` and drop
  *  the connection. The declared length is only an early exit: chunked responses
  *  have none, and for compressed ones it is the size before decompression. */
-export async function readBoundedBytes(resp: Response, limit: number, tooLarge: string): Promise<Uint8Array> {
+export async function readBoundedBytes(
+	resp: Response,
+	limit: number,
+	tooLarge: string,
+	signal?: AbortSignal,
+): Promise<Uint8Array> {
+	if (signal?.aborted) {
+		await resp.body?.cancel().catch(() => undefined);
+		signal.throwIfAborted();
+	}
 	if (Number(resp.headers.get("content-length")) > limit) {
 		await resp.body?.cancel().catch(() => undefined);
 		throw new Error(tooLarge);
 	}
 	const reader = resp.body?.getReader();
 	if (!reader) return new Uint8Array();
+	const onAbort = () => {
+		void reader.cancel().catch(() => undefined);
+	};
+	signal?.addEventListener("abort", onAbort, { once: true });
 	const chunks: Uint8Array[] = [];
 	let length = 0;
 	try {
+		signal?.throwIfAborted();
 		for (;;) {
 			const { done, value } = await reader.read();
+			signal?.throwIfAborted();
 			if (done) break;
 			length += value.byteLength;
 			if (length > limit) throw new Error(tooLarge);
 			chunks.push(value);
 		}
 	} finally {
+		signal?.removeEventListener("abort", onAbort);
 		await reader.cancel().catch(() => undefined);
 		reader.releaseLock();
 	}
