@@ -343,11 +343,11 @@ describe("web_search on the injected port (web.ts)", () => {
 			jinaSignal = init.signal ?? undefined;
 			return await new Promise<Response>((_resolve, reject) => {
 				init.signal?.addEventListener("abort", () => reject(new Error("jina aborted")), { once: true });
+				jinaAc.abort();
 			});
 		};
 		try {
 			const pending = web_fetch!.execute!("c-jina-abort", { url: "https://example.com/spa-abort" }, jinaAc.signal);
-			setTimeout(() => jinaAc.abort(), 15);
 			await assert.rejects(pending, /Operation aborted/);
 			assert.deepEqual(jinaCalls, ["https://example.com/spa-abort", "https://r.jina.ai/https://example.com/spa-abort"]);
 			assert.equal(jinaSignal?.aborted, true);
