@@ -373,16 +373,41 @@ test("malformed EXIF headers in WebP and JPEG return orientation 1 without loopi
 	loopWebp.writeUInt32LE(0xfffffff8, 16);
 	const moduleUrl = new URL("../src/agent/image-processing/exif-orientation.mjs", import.meta.url).href;
 	const worker = new Worker(
-		`import { parentPort, workerData } from "node:worker_threads";
+		`import { parentPort } from "node:worker_threads";
 		import { getExifOrientation } from ${JSON.stringify(moduleUrl)};
-		parentPort.postMessage(getExifOrientation(workerData));`,
-		{ eval: true, workerData: loopWebp },
+		parentPort.once("message", (bytes) => parentPort.postMessage(getExifOrientation(bytes)));
+		parentPort.postMessage("ready");`,
+		{ eval: true, execArgv: [] },
 	);
 	try {
 		const orientation = await new Promise<number>((resolve, reject) => {
-			const timer = setTimeout(() => reject(new Error("getExifOrientation hung on high-bit WebP chunk size")), 2000);
-			worker.once("message", (value: number) => { clearTimeout(timer); resolve(value); });
-			worker.once("error", (err) => { clearTimeout(timer); reject(err); });
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const cleanup = () => {
+				if (timer) clearTimeout(timer);
+				worker.off("message", onMessage);
+				worker.off("error", onError);
+				worker.off("exit", onExit);
+			};
+			const onMessage = (value: "ready" | number) => {
+				if (value === "ready") {
+					timer = setTimeout(() => {
+						cleanup();
+						reject(new Error("getExifOrientation hung on high-bit WebP chunk size"));
+					}, 2000);
+					worker.postMessage(loopWebp);
+					return;
+				}
+				cleanup();
+				resolve(value);
+			};
+			const onError = (err: Error) => { cleanup(); reject(err); };
+			const onExit = (code: number) => {
+				cleanup();
+				reject(new Error(`EXIF worker exited before replying (${code})`));
+			};
+			worker.on("message", onMessage);
+			worker.once("error", onError);
+			worker.once("exit", onExit);
 		});
 		assert.equal(orientation, 1);
 	} finally {
@@ -463,4 +488,48 @@ test("missing cwd-relative worker falls back in-process without altering the cal
 		process.chdir(cwd);
 		await rm(dir, { recursive: true, force: true });
 	}
+});
+
+test("extreme aspect-ratio images clamp scaled dimensions to at least 1px instead of failing", async () => {
+	const wide = await processImage(png(5000, 1), "image/png");
+	assert.ok(wide.ok, "5000x1 image should resize instead of being omitted");
+	const decodedWide = photon.PhotonImage.new_from_byteslice(Buffer.from(wide.data, "base64"));
+	try {
+		assert.equal(decodedWide.get_width(), 2000);
+		assert.equal(decodedWide.get_height(), 1);
+	} finally { decodedWide.free(); }
+
+	const tall = await resizeImage(png(1, 5000), "image/png");
+	assert.ok(tall, "1x5000 image should resize instead of returning null");
+	assert.equal(tall.width, 1);
+	assert.equal(tall.height, 2000);
+
+	// Both dimensions exceed the cap and the second pass would round width to 0.
+	const both = await resizeImage(png(400, 1000), "image/png", { maxWidth: 100, maxHeight: 1 });
+	assert.ok(both, "two-pass extreme aspect resize should clamp to 1x1");
+	assert.equal(both.width, 1);
+	assert.equal(both.height, 1);
+});
+
+test("explicit undefined resize options fall back to defaults", async () => {
+	const resized = await resizeImageInProcess(png(96, 96), "image/png", {
+		maxWidth: 64,
+		maxHeight: undefined,
+		maxBytes: undefined,
+		jpegQuality: undefined,
+	});
+	assert.ok(resized, "undefined fields must not clobber numeric defaults");
+	assert.equal(resized.width, 64);
+	assert.equal(resized.height, 64);
+
+	const small = png(48, 48);
+	const unchanged = await resizeImageInProcess(small, "image/png", {
+		maxWidth: undefined,
+		maxHeight: undefined,
+		maxBytes: undefined,
+		jpegQuality: undefined,
+	});
+	assert.ok(unchanged);
+	assert.equal(unchanged.wasResized, false);
+	assert.equal(unchanged.data, small.toString("base64"));
 });
