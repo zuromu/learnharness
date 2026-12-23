@@ -96,10 +96,23 @@ const runDemoInput = Type.Object({
 	),
 });
 
+async function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (!signal) return promise;
+	let onAbort!: () => void;
+	const cancelled = new Promise<never>((_, reject) => {
+		onAbort = () => reject(signal.reason);
+		if (signal.aborted) onAbort();
+		else signal.addEventListener("abort", onAbort, { once: true });
+	});
+	try { return await Promise.race([promise, cancelled]); }
+	finally { signal.removeEventListener("abort", onAbort); }
+}
+
 export function createDemoBuilderTools(
 	state: BuilderState,
 	headless: HeadlessApi,
 	onActivity?: (line: string) => void,
+	abortSignal?: AbortSignal,
 ): Record<string, AgentTool<any>> {
 	return healToolRecord({
 		write_demo: {
@@ -109,7 +122,9 @@ export function createDemoBuilderTools(
 				"Write the complete self-contained HTML document for the demo (overwrites any previous version). " +
 				"Always follow with run_demo to test it headlessly.",
 			parameters: writeDemoInput,
-			execute: serverExecute("write_demo", writeDemoInput, async ({ html }) => {
+			execute: serverExecute("write_demo", writeDemoInput, async ({ html }, ctx) => {
+				abortSignal?.throwIfAborted();
+				ctx.signal?.throwIfAborted();
 				if (!html || html.trim().length === 0) return "ERROR: empty document — write the full HTML.";
 				state.html = html;
 				onActivity?.(`write_demo: ${(html.length / 1024).toFixed(1)} KB`);
@@ -123,19 +138,29 @@ export function createDemoBuilderTools(
 				"Headlessly execute the current demo in a browser and report console errors, uncaught errors, and failed requests. " +
 				"Optionally pass a probe expression to assert on page state.",
 			parameters: runDemoInput,
-			execute: serverExecute("run_demo", runDemoInput, async ({ probe }) => {
+			execute: serverExecute("run_demo", runDemoInput, async ({ probe }, ctx) => {
+				abortSignal?.throwIfAborted();
+				ctx.signal?.throwIfAborted();
 				if (!state.html) return "ERROR: nothing to run — call write_demo first.";
 				const reason = headless.unavailableReason();
 				if (reason) return `HEADLESS UNAVAILABLE: ${reason}`;
+				const html = state.html;
 				let result: DemoRunResult;
 				try {
-					result = await headless.runDemo(state.html, probe ? { probe } : undefined);
+					result = await abortable(
+						headless.runDemo(html, probe ? { probe } : undefined),
+						abortSignal,
+					);
 				} catch (err) {
+					abortSignal?.throwIfAborted();
 					const msg = err instanceof Error ? err.message : String(err);
-					onActivity?.("run_demo: browser error");
+					if (!ctx.signal?.aborted) onActivity?.("run_demo: browser error");
 					return `HEADLESS ERROR (retrying may help): ${msg}`;
 				}
-				state.testedHtml = state.html;
+				abortSignal?.throwIfAborted();
+				// Only the per-call timeout is left here: a late run must not touch the state.
+				if (ctx.signal?.aborted) throw new Error("run_demo timed out, the result was discarded");
+				state.testedHtml = html;
 				state.lastResult = result;
 				onActivity?.(
 					result.ok ? "run_demo: clean" : `run_demo: ${summarizeCounts(result)}`,
@@ -182,6 +207,7 @@ function failureSummary(result: DemoRunResult | null): string {
 }
 
 export async function runDemoBuilder(input: DemoBuilderInput, opts: DemoBuilderOptions = {}): Promise<DemoResult> {
+	opts.abortSignal?.throwIfAborted();
 	const headless = opts.headless ?? getHeadless();
 	const title = input.title.trim() || "Interactive demo";
 	const brief = input.brief.trim() || "(no brief)";
@@ -204,22 +230,30 @@ export async function runDemoBuilder(input: DemoBuilderInput, opts: DemoBuilderO
 
 	let finalText = "";
 	try {
-		const result = await runSubagent(Object.values(createDemoBuilderTools(state, headless, opts.onActivity)), {
-			role: "demoBuilder",
-			engine: opts.engine,
-			systemPrompt: INSTRUCTIONS,
-			prompt,
-			maxTurns: opts.maxSteps,
-			abortSignal: opts.abortSignal,
-			onUsage: (usage) => opts.onUsage?.(usage),
-			onToolStart: (toolName) => opts.onActivity?.(toolName),
-			chatId: opts.chatId,
-		});
+		const result = await runSubagent(
+			Object.values(createDemoBuilderTools(state, headless, opts.onActivity, opts.abortSignal)),
+			{
+				role: "demoBuilder",
+				engine: opts.engine,
+				systemPrompt: INSTRUCTIONS,
+				prompt,
+				maxTurns: opts.maxSteps,
+				abortSignal: opts.abortSignal,
+				onUsage: (usage) => opts.onUsage?.(usage),
+				onToolStart: (toolName) => {
+					if (!opts.abortSignal?.aborted) opts.onActivity?.(toolName);
+				},
+				chatId: opts.chatId,
+			},
+		);
 		finalText = result.text;
 	} catch (err) {
+		opts.abortSignal?.throwIfAborted();
 		const msg = err instanceof Error ? err.message : String(err);
 		return { title, html: "", tested: true, notes: `FAILED: the builder crashed — ${msg}` };
 	}
+
+	opts.abortSignal?.throwIfAborted();
 
 	// The model produced nothing.
 	if (!state.html) {
@@ -235,13 +269,16 @@ export async function runDemoBuilder(input: DemoBuilderInput, opts: DemoBuilderO
 	// even when the model claims success or forgets the final run_demo.
 	if (state.testedHtml !== state.html || !state.lastResult?.ok) {
 		opts.onActivity?.("final verification");
+		opts.abortSignal?.throwIfAborted();
 		let verify: DemoRunResult;
 		try {
-			verify = await headless.runDemo(state.html);
+			verify = await abortable(headless.runDemo(state.html), opts.abortSignal);
 		} catch (err) {
+			opts.abortSignal?.throwIfAborted();
 			const msg = err instanceof Error ? err.message : String(err);
 			return { title, html: "", tested: true, notes: `FAILED: final verification crashed — ${msg}` };
 		}
+		opts.abortSignal?.throwIfAborted();
 		state.lastResult = verify;
 		if (!verify.ok) {
 			return {
