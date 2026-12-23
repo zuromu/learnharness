@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
-import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai";
+import { validateToolArguments, type AssistantMessage, type ToolResultMessage } from "@earendil-works/pi-ai";
 
 import {
 	activeProblemOf,
@@ -179,12 +179,93 @@ describe("target validation — names normalize to ids, unknowns reject", () => 
 
 	it("UNTAGGED PROBLEMS (owner round 12): absent target poses freely; [] heals away to absent", async () => {
 		const tool = problemTool(createPracticeGate(ctxOf([])), graphNodes);
-		const absent = await tool.execute("call_a", { statement: "S", mode: "recall", modelSolution: "M" } as never);
+		const absentInput = { statement: "S", mode: "recall", modelSolution: "M" };
+		const absent = await tool.execute("call_a", absentInput as never);
 		assert.equal(absent.isError, undefined, "no targets = an untagged problem, never a rejection");
+		const preparedAbsent = tool.prepareArguments!(absentInput);
+		assert.equal(preparedAbsent, absentInput, "absent target passes through untouched (same reference)");
+		assert.equal(Object.hasOwn(preparedAbsent as object, "target"), false);
 		const healed = tool.prepareArguments!({ statement: "S", mode: "recall", target: [], modelSolution: "M" }) as {
 			target?: string[];
 		};
-		assert.ok(!healed.target || healed.target.length === 0, "an explicit [] is the model saying no-targets — healed away");
+		assert.equal(Object.hasOwn(healed, "target"), false, "an explicit [] removes the target key completely");
+		const healedStringified = tool.prepareArguments!({ statement: "S", mode: "recall", target: "[]", modelSolution: "M" }) as {
+			target?: string[];
+		};
+		assert.equal(Object.hasOwn(healedStringified, "target"), false, "a stringified [] also removes target");
+		const withoutNodes = problemTool(createPracticeGate(ctxOf([])));
+		const bareEmpty = withoutNodes.prepareArguments!({ statement: "S", mode: "recall", target: [], modelSolution: "M" }) as {
+			target?: string[];
+		};
+		assert.equal(Object.hasOwn(bareEmpty, "target"), false, "an explicit [] removes target even without graphNodes");
+		const validated = validateToolArguments(tool, {
+			type: "toolCall",
+			id: "call_empty_target",
+			name: "problem",
+			arguments: healed as never,
+		});
+		assert.equal(validated.target, undefined);
+	});
+
+	it("non-array targets stay intact instead of silently turning untagged", async () => {
+		const tool = problemTool(createPracticeGate(ctxOf([])), graphNodes);
+		for (const badTarget of ["n_parity", "ghost-prop", 42, { id: "n_parity" }, null]) {
+			const raw = { statement: "S", mode: "recall", target: badTarget, modelSolution: "M" };
+			assert.equal(tool.prepareArguments!(raw), raw, `non-array target (${String(badTarget)}) must pass through untouched`);
+		}
+		// Object target is rejected by schema validation instead of being erased to undefined.
+		const objectTarget = { statement: "S", mode: "recall", target: { id: "n_parity" }, modelSolution: "M" };
+		assert.throws(() => {
+			validateToolArguments(tool, {
+				type: "toolCall",
+				id: "call_object_target",
+				name: "problem",
+				arguments: tool.prepareArguments!(objectTarget) as never,
+			});
+		});
+		// String/number targets coerced to 1-element arrays by pi-ai still reach admission:
+		// unknown values reject and valid ids stay tagged rather than disappearing.
+		const ghostValidated = validateToolArguments(tool, {
+			type: "toolCall",
+			id: "call_ghost_str",
+			name: "problem",
+			arguments: tool.prepareArguments!({ statement: "S", mode: "recall", target: "ghost-prop", modelSolution: "M" }) as never,
+		});
+		const ghostResult = await tool.execute("call_ghost_str", ghostValidated);
+		assert.equal(ghostResult.isError, true);
+		const validValidated = validateToolArguments(tool, {
+			type: "toolCall",
+			id: "call_valid_str",
+			name: "problem",
+			arguments: tool.prepareArguments!({ statement: "S", mode: "recall", target: "n_parity", modelSolution: "M" }) as never,
+		});
+		assert.deepEqual(validValidated.target, ["n_parity"]);
+	});
+
+	it("a bare NAME string still becomes its id, and a null target poses untagged", async () => {
+		const tool = problemTool(createPracticeGate(ctxOf([])), graphNodes);
+		const validated = (target: unknown) => validateToolArguments(tool, {
+			type: "toolCall",
+			id: "call_bare_target",
+			name: "problem",
+			arguments: tool.prepareArguments!({ statement: "S", mode: "recall", target, modelSolution: "M" }) as never,
+		});
+		assert.deepEqual(validated("Parity of a sum").target, ["n_parity"]);
+		const untagged = validated(null);
+		assert.equal(untagged.target, undefined);
+		assert.equal((await tool.execute("call_bare_target", untagged)).isError, undefined);
+	});
+
+	it("non-object arguments pass through prepareArguments without throwing", () => {
+		const withNodes = problemTool(createPracticeGate(ctxOf([])), graphNodes);
+		const withoutNodes = problemTool(createPracticeGate(ctxOf([])));
+		for (const tool of [withNodes, withoutNodes]) {
+			assert.equal(tool.prepareArguments!(null), null);
+			assert.equal(tool.prepareArguments!(undefined), undefined);
+			assert.equal(tool.prepareArguments!("raw"), "raw");
+			const arr = ["n_parity"];
+			assert.equal(tool.prepareArguments!(arr), arr);
+		}
 	});
 
 	it("NO node source (the legacy/test wiring) = no validation, free strings ack", async () => {
