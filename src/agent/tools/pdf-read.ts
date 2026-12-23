@@ -136,7 +136,7 @@ export function createPdfReadTools(dir: string): Record<string, AgentTool<any>> 
 						await resp.body?.cancel().catch(() => undefined);
 						throw new Error(`Not a PDF (content-type ${contentType.split(";")[0] || "unknown"})`);
 					}
-					const bytes = await readBoundedBytes(resp, MAX_PDF_BYTES, "PDF too large (over 25 MB)");
+					const bytes = await readBoundedBytes(resp, MAX_PDF_BYTES, "PDF too large (over 25 MB)", signal);
 					if (signal?.aborted) throw new Error("Operation aborted");
 					if (bytes.length === 0) throw new Error("Empty response");
 					filePath = path.join(dir, pdfFileName(url));

@@ -390,6 +390,28 @@ describe("researcher pdf tools cleanup and abort handling", () => {
 		}
 	});
 
+	it("web_fetch_pdf cancels a stalled download when aborted mid-body", async () => {
+		const dir = await newDir();
+		const tools = createPdfReadTools(dir);
+		const controller = new AbortController();
+		// The tracked body sends one chunk, then stalls without closing.
+		const tracked = trackedResponse("application/pdf");
+		safeFetchOverride.current = async () => {
+			setTimeout(() => controller.abort(), 15);
+			return tracked.response;
+		};
+		try {
+			await assert.rejects(
+				() => tools.web_fetch_pdf!.execute!("t20b", { url: "https://example.com/stalled.pdf" }, controller.signal),
+				/Operation aborted/,
+			);
+			assert.equal(tracked.state.cancelled, true, "stalled body should be cancelled on abort");
+			assert.deepEqual(await fs.readdir(dir), [], "aborted download should not write a file");
+		} finally {
+			safeFetchOverride.current = undefined;
+		}
+	});
+
 	it("web_fetch_pdf removes the downloaded file when pdfInfo fails after pdfProbe", async () => {
 		const dir = await newDir();
 		const tools = createPdfReadTools(dir);
