@@ -85,8 +85,11 @@ test("publishing with no listeners is a no-op", () => {
 	assert.doesNotThrow(() => publishWebSubscriptionPacket("lh:chatgpt", { n: 4 }));
 });
 
-test("the runtime is shared through globalThis, so a second module copy sees the same owner", () => {
+test("the runtime is shared through globalThis, so a second module copy sees the same owner", async () => {
+	const specifier = "../src/agent/subscription-runtime.ts?copy";
+	const copy = await import(specifier) as typeof import("../src/agent/subscription-runtime.ts");
+	assert.notEqual(copy.webSubscriptionsEnabled, webSubscriptionsEnabled, "the import really loads a second copy");
 	configureWebSubscriptionRuntime(async () => "ok" as never);
-	assert.ok(state[KEY], "runtime is stored under Symbol.for('lh.webSubscriptionRuntime')");
-	assert.equal(webSubscriptionsEnabled(), true);
+	assert.equal(copy.webSubscriptionsEnabled(), true);
+	assert.equal(await copy.webSubscriptionRequest("lh:chatgpt", "status", {}), "ok");
 });
