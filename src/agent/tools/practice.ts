@@ -93,7 +93,8 @@ export function preparePracticeProblemArguments(
 	if (!healed || typeof healed !== "object" || Array.isArray(healed)) return healed;
 	const record = healed as Record<string, unknown>;
 	// Validation wraps a bare string in a list, but only after names resolve here.
-	const target = typeof record.target === "string" ? [record.target] : record.target;
+	// A blank string carries no tag, so it counts as an empty list.
+	const target = typeof record.target === "string" ? (record.target.trim() ? [record.target] : []) : record.target;
 	if (!Array.isArray(target)) return healed;
 	if (target.length === 0) {
 		const { target: _empty, ...rest } = record;

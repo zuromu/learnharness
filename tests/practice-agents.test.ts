@@ -193,6 +193,8 @@ describe("target validation — names normalize to ids, unknowns reject", () => 
 			target?: string[];
 		};
 		assert.equal(Object.hasOwn(healedStringified, "target"), false, "a stringified [] also removes target");
+		const healedBlank = tool.prepareArguments!({ statement: "S", mode: "recall", target: " ", modelSolution: "M" }) as object;
+		assert.equal(Object.hasOwn(healedBlank, "target"), false, "a blank string also removes target");
 		const withoutNodes = problemTool(createPracticeGate(ctxOf([])));
 		const bareEmpty = withoutNodes.prepareArguments!({ statement: "S", mode: "recall", target: [], modelSolution: "M" }) as {
 			target?: string[];
