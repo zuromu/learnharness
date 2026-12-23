@@ -13,11 +13,13 @@ const {
 	catalogProviders,
 	catalogRolePins,
 	catalogSlots,
+	clampAgentLevels,
 	clampChatLevel,
 	clampModelsLevels,
 	modelCatalog,
 	rolePinsFor,
 	toModelDto,
+	validateAgentSettings,
 	validateChatSettings,
 	validateModelsSettings,
 } = await import("../src/server/model-catalog.ts");
@@ -258,6 +260,69 @@ describe("the models-section validation gate", () => {
 
 	it("accepts empty settings (the clear-slots write)", () => {
 		assert.deepEqual(validateModelsSettings({}), { ok: true });
+	});
+});
+
+describe("the agent-section validation and level clamping", () => {
+	it("validates introduced role models and allows unchanged saved pins", () => {
+		const valid = { provider: "openrouter", id: "z-ai/glm-5.3-flash" };
+		const unavailable = { provider: "github-copilot-subscription", id: "missing" };
+		assert.deepEqual(validateAgentSettings({}), { ok: true });
+		assert.deepEqual(validateAgentSettings({ models: { researcher: { model: valid } } }), { ok: true });
+		assert.deepEqual(validateAgentSettings({ models: { auditor: { thinkingLevel: "xhigh" } } }), { ok: true });
+		assert.equal(validateAgentSettings({ models: { researcher: { model: { provider: "nope", id: "x" } } } }).ok, false);
+		assert.equal(validateAgentSettings({ models: { researcher: { model: { provider: "openrouter", id: "nope/nope" } } } }).ok, false);
+		assert.equal(validateAgentSettings({ models: { researcher: { model: unavailable } } }).ok, false);
+		assert.deepEqual(
+			validateAgentSettings(
+				{ models: { researcher: { model: unavailable, thinkingLevel: "low" } } },
+				{ models: { researcher: { model: unavailable, thinkingLevel: "high" } } },
+			),
+			{ ok: true },
+		);
+		assert.equal(
+			validateAgentSettings(
+				{ models: { auditor: { model: unavailable } } },
+				{ models: { researcher: { model: unavailable } } },
+			).ok,
+			false,
+		);
+	});
+
+	it("clampAgentLevels clamps against each role's override model or tier slot", () => {
+		const glm = { provider: "openrouter", id: "z-ai/glm-5.3-flash" };
+		const slots = { strong: glm, cheap: glm, vision: null };
+		assert.deepEqual(
+			clampAgentLevels(
+				{
+					tools: { research: false },
+					models: {
+						researcher: { model: { provider: "openrouter", id: "qwen/qwen3.8-max-0902" }, thinkingLevel: "xhigh" },
+						auditor: { thinkingLevel: "minimal" },
+						visualMaker: { thinkingLevel: "minimal" },
+						sideQuestion: { thinkingLevel: "xhigh" },
+					},
+				},
+				slots,
+			),
+			{
+				tools: { research: false },
+				models: {
+					researcher: {
+						model: { provider: "openrouter", id: "qwen/qwen3.8-max-0902" },
+						thinkingLevel: clampThinkingLevel(qwenModel(), "xhigh"),
+					},
+					auditor: { thinkingLevel: "low" },
+					visualMaker: { thinkingLevel: "minimal" },
+					sideQuestion: { thinkingLevel: "xhigh" },
+				},
+			},
+		);
+		// With its own model, a side question clamps like every other role.
+		assert.deepEqual(
+			clampAgentLevels({ models: { sideQuestion: { model: glm, thinkingLevel: "xhigh" } } }, slots),
+			{ models: { sideQuestion: { model: glm, thinkingLevel: "max" } } },
+		);
 	});
 });
 
