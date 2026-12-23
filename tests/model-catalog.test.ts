@@ -314,9 +314,14 @@ describe("the agent-section validation and level clamping", () => {
 					},
 					auditor: { thinkingLevel: "low" },
 					visualMaker: { thinkingLevel: "minimal" },
-					sideQuestion: { thinkingLevel: "max" },
+					sideQuestion: { thinkingLevel: "xhigh" },
 				},
 			},
+		);
+		// With its own model, a side question clamps like every other role.
+		assert.deepEqual(
+			clampAgentLevels({ models: { sideQuestion: { model: glm, thinkingLevel: "xhigh" } } }, slots),
+			{ models: { sideQuestion: { model: glm, thinkingLevel: "max" } } },
 		);
 	});
 });

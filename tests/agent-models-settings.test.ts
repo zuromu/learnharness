@@ -145,7 +145,8 @@ test("PUT /api/settings/agent clamps thinking levels against the override model 
 		researcher: { model: glm, thinkingLevel: "max" },
 		auditor: { thinkingLevel: "low" },
 		visualMaker: { thinkingLevel: "low" },
-		sideQuestion: { thinkingLevel: "max" },
+		// Runs on the chat's own model, so the strong slot must not rewrite it.
+		sideQuestion: { thinkingLevel: "xhigh" },
 	});
 });
 

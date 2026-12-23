@@ -137,7 +137,8 @@ export async function PUT(request: Request, ctx: { params: Promise<{ section: st
 	// clamp against the record's resolved strong slot (the chain's
 	// fallback); the models section's slots each carry their own model.
 	// The agent section clamps role overrides against each override's own
-	// model or its resolved tier slot, after healing orphaned prompt switches.
+	// model or its resolved tier slot (a side question's bare level rides
+	// unchecked), after healing orphaned prompt switches.
 	const sectionOut =
 		section === "chat"
 			? clampChatLevel(parsed.settings as ChatSettings, effectiveSettings().models.strong)

@@ -369,9 +369,10 @@ export function clampChatLevel(settings: ChatSettings, strong: EffectiveSlot | n
 }
 
 /** Clamp pinned thinking levels in agent.models against each role's own
- * override model, or else its resolved tier slot (ROLE_SLOT). When no model is
- * resolved anywhere (or metadata is unavailable for an unchanged disconnected
- * pin), the level rides unchecked until runtime. */
+ * override model, or else its resolved tier slot (ROLE_SLOT). A side question
+ * without its own model runs on the chat's model (resolveSideQuestionSpec),
+ * unknown here. That level, one with no model anywhere, or one on an
+ * unavailable saved pin rides unchecked until runtime. */
 export function clampAgentLevels(
 	settings: AgentSettings,
 	slots: Record<ModelSlotName, EffectiveSlot | null>,
@@ -385,7 +386,7 @@ export function clampAgentLevels(
 			out[role] = override;
 			continue;
 		}
-		const slot = slots[ROLE_SLOT[role]];
+		const slot = role === "sideQuestion" ? null : slots[ROLE_SLOT[role]];
 		const provider = override.model?.provider ?? slot?.provider;
 		const id = override.model?.id ?? slot?.id;
 		out[role] =
