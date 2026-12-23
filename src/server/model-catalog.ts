@@ -57,7 +57,9 @@ import { CLAUDE_CODE_PROVIDER } from "../agent/claude-code/constants.ts";
 import {
 	BACKGROUND_MODEL_ROLES,
 	MODEL_SLOTS,
+	ROLE_SLOT,
 	customProviderUsable,
+	type AgentSettings,
 	type BackgroundModelRole,
 	type ModelSlotName,
 	type ModelsSettings,
@@ -278,16 +280,33 @@ export function validateModelsSettings(settings: ModelsSettings, stored?: Models
 		if (!slot) continue;
 		const previous = stored?.[name]?.model;
 		if (slot.model && previous && slot.model.provider === previous.provider && slot.model.id === previous.id) continue;
-		const verdict = validateSlotSpec(name, slot);
+		const verdict = validateModelSpec(slot);
 		if (!verdict.ok) return verdict;
 	}
 	return { ok: true };
 }
 
-function validateSlotSpec(name: ModelSlotName, slot: { model?: { provider: string; id: string }; thinkingLevel?: ThinkingLevel }): SettingsValidation {
+/** Validate introduced/replaced per-role model overrides in agent.models.
+ * Unchanged saved pins for the same role may remain while unavailable so
+ * unrelated agent edits (tools, prompts, concurrency, or another role) do not
+ * get trapped behind a 400. Without a stored section, checks stay strict. */
+export function validateAgentSettings(settings: AgentSettings, stored?: AgentSettings): SettingsValidation {
+	if (!settings.models) return { ok: true };
+	for (const role of BACKGROUND_MODEL_ROLES) {
+		const override = settings.models[role];
+		if (!override?.model) continue;
+		const previous = stored?.models?.[role]?.model;
+		if (previous && override.model.provider === previous.provider && override.model.id === previous.id) continue;
+		const verdict = validateModelSpec(override);
+		if (!verdict.ok) return verdict;
+	}
+	return { ok: true };
+}
+
+function validateModelSpec(spec: { model?: { provider: string; id: string }; thinkingLevel?: ThinkingLevel }): SettingsValidation {
 	const providers = connectionProviderIds();
-	if (slot.model) {
-		const { provider, id } = slot.model;
+	if (spec.model) {
+		const { provider, id } = spec.model;
 		if (!providers.includes(provider)) {
 			return { ok: false, error: `Unknown provider "${provider}" — configured: ${providers.join(", ")}` };
 		}
@@ -347,4 +366,32 @@ export function clampChatLevel(settings: ChatSettings, strong: EffectiveSlot | n
 	const id = settings.model?.id ?? strong?.id;
 	if (!provider || !id) return settings;
 	return { ...settings, thinkingLevel: clampLevelFor(provider, id, settings.thinkingLevel) };
+}
+
+/** Clamp pinned thinking levels in agent.models against each role's own
+ * override model, or else its resolved tier slot (ROLE_SLOT). When no model is
+ * resolved anywhere (or metadata is unavailable for an unchanged disconnected
+ * pin), the level rides unchecked until runtime. */
+export function clampAgentLevels(
+	settings: AgentSettings,
+	slots: Record<ModelSlotName, EffectiveSlot | null>,
+): AgentSettings {
+	if (!settings.models) return settings;
+	const out: NonNullable<AgentSettings["models"]> = {};
+	for (const role of BACKGROUND_MODEL_ROLES) {
+		const override = settings.models[role];
+		if (!override) continue;
+		if (override.thinkingLevel === undefined) {
+			out[role] = override;
+			continue;
+		}
+		const slot = slots[ROLE_SLOT[role]];
+		const provider = override.model?.provider ?? slot?.provider;
+		const id = override.model?.id ?? slot?.id;
+		out[role] =
+			provider && id
+				? { ...override, thinkingLevel: clampLevelFor(provider, id, override.thinkingLevel) }
+				: override;
+	}
+	return { ...settings, models: out };
 }
