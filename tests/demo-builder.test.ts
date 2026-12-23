@@ -267,6 +267,26 @@ describe("demo-builder abort handling", () => {
 		assert.deepEqual(activities, [], "late completion after timeout emits no activity");
 	});
 
+	it("run_demo reports a tool timeout as a timeout, not as an abort, when headless settles just after it", async () => {
+		const state = { html: GOOD_HTML as string | null, testedHtml: null as string | null, lastResult: null as DemoRunResult | null };
+		const settleAfterTimeout = (settle: () => DemoRunResult) =>
+			createDemoBuilderTools(state, makeHeadless({
+				async runDemo() {
+					await new Promise((resolve) => setTimeout(resolve, 60));
+					return settle();
+				},
+			}));
+		toolTimeoutMs.current = 20;
+
+		const failed = await settleAfterTimeout(() => {
+			throw new Error("page.setContent: Timeout 30000ms exceeded");
+		}).run_demo!.execute("c1", {});
+		assert.match(JSON.stringify(failed.content), /HEADLESS ERROR.*Timeout 30000ms exceeded/);
+
+		await assert.rejects(settleAfterTimeout(() => CLEAN_RUN).run_demo!.execute("c2", {}), /timed out/);
+		assert.equal(state.testedHtml, null, "a discarded run does not mark html tested");
+	});
+
 	it("skips launching final verification when aborted during the final verification activity callback", async () => {
 		const ac = new AbortController();
 		const engine = scriptedModel([

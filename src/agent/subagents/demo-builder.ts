@@ -96,35 +96,16 @@ const runDemoInput = Type.Object({
 	),
 });
 
-function abortErrorFor(signal: AbortSignal): unknown {
-	return signal.reason ?? Object.assign(new Error("aborted"), { name: "AbortError" });
-}
-
-async function awaitOrAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+async function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
 	if (!signal) return promise;
-	if (signal.aborted) {
-		promise.catch(() => {});
-		throw abortErrorFor(signal);
-	}
-	return await new Promise<T>((resolve, reject) => {
-		const onAbort = () => {
-			promise.catch(() => {});
-			reject(abortErrorFor(signal));
-		};
-		signal.addEventListener("abort", onAbort, { once: true });
-		promise.then(
-			(value) => {
-				signal.removeEventListener("abort", onAbort);
-				if (signal.aborted) onAbort();
-				else resolve(value);
-			},
-			(err) => {
-				signal.removeEventListener("abort", onAbort);
-				if (signal.aborted) onAbort();
-				else reject(err);
-			},
-		);
+	let onAbort!: () => void;
+	const cancelled = new Promise<never>((_, reject) => {
+		onAbort = () => reject(signal.reason);
+		if (signal.aborted) onAbort();
+		else signal.addEventListener("abort", onAbort, { once: true });
 	});
+	try { return await Promise.race([promise, cancelled]); }
+	finally { signal.removeEventListener("abort", onAbort); }
 }
 
 export function createDemoBuilderTools(
@@ -166,19 +147,19 @@ export function createDemoBuilderTools(
 				const html = state.html;
 				let result: DemoRunResult;
 				try {
-					result = await awaitOrAbort(
+					result = await abortable(
 						headless.runDemo(html, probe ? { probe } : undefined),
 						abortSignal,
 					);
 				} catch (err) {
 					abortSignal?.throwIfAborted();
-					if (ctx.signal?.aborted) throw abortErrorFor(ctx.signal);
 					const msg = err instanceof Error ? err.message : String(err);
-					onActivity?.("run_demo: browser error");
+					if (!ctx.signal?.aborted) onActivity?.("run_demo: browser error");
 					return `HEADLESS ERROR (retrying may help): ${msg}`;
 				}
 				abortSignal?.throwIfAborted();
-				if (ctx.signal?.aborted) throw abortErrorFor(ctx.signal);
+				// Only the per-call timeout is left here: a late run must not touch the state.
+				if (ctx.signal?.aborted) throw new Error("run_demo timed out, the result was discarded");
 				state.testedHtml = html;
 				state.lastResult = result;
 				onActivity?.(
@@ -291,7 +272,7 @@ export async function runDemoBuilder(input: DemoBuilderInput, opts: DemoBuilderO
 		opts.abortSignal?.throwIfAborted();
 		let verify: DemoRunResult;
 		try {
-			verify = await awaitOrAbort(headless.runDemo(state.html), opts.abortSignal);
+			verify = await abortable(headless.runDemo(state.html), opts.abortSignal);
 		} catch (err) {
 			opts.abortSignal?.throwIfAborted();
 			const msg = err instanceof Error ? err.message : String(err);
