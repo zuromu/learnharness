@@ -72,4 +72,12 @@ test("bad plugin authoring or graph targets never claim the shared problem gate"
   assert.equal((await tool.execute("bad-target", { ...input, target: ["absent"] })).isError, true); assert.equal(gate.problemActive, false);
   const prepared = tool.prepareArguments!({ ...input, target: ["Node"] });
   assert.deepEqual((prepared as { target: string[] }).target, ["n"]);
+  assert.equal(tool.prepareArguments!(null), null);
+  assert.equal(tool.prepareArguments!("raw"), "raw");
+  const bareName = tool.prepareArguments!({ ...input, target: "Node" });
+  assert.deepEqual((bareName as { target: string[] }).target, ["n"]);
+  const badTarget = { ...input, target: { id: "n" } };
+  assert.equal(tool.prepareArguments!(badTarget), badTarget);
+  const emptyTarget = tool.prepareArguments!({ ...input, target: [] }) as Record<string, unknown>;
+  assert.equal(Object.hasOwn(emptyTarget, "target"), false);
 });

@@ -74,6 +74,41 @@ export const problemInputObject = practiceProblemInputSchema;
 
 export type ProblemInput = Static<typeof problemInputObject>;
 
+/** Shared argument preparation for native and plugin practice poses.
+ * Non-object args and targets that are neither a list nor a string pass
+ * through untouched for schema validation to coerce or reject, never
+ * silently untagged.
+ * UNTAGGED PROBLEMS (owner round 12): an explicit empty list is the model
+ * saying "no targets", so the key is removed and the record's canonical
+ * form is tagged-or-absent, never [].
+ * TARGET NORMALIZATION (owner round 9): names become ids, since the mastery
+ * trace groups on them; unresolvable strings pass through for execute to
+ * reject. */
+export function preparePracticeProblemArguments(
+	args: unknown,
+	schema: Parameters<typeof healEncodedArguments>[1],
+	graphNodes?: PracticeToolContext["graphNodes"],
+): unknown {
+	const healed = healEncodedArguments(args, schema);
+	if (!healed || typeof healed !== "object" || Array.isArray(healed)) return healed;
+	const record = healed as Record<string, unknown>;
+	// Validation wraps a bare string in a list, but only after names resolve here.
+	// A blank string carries no tag, so it counts as an empty list.
+	const target = typeof record.target === "string" ? (record.target.trim() ? [record.target] : []) : record.target;
+	if (!Array.isArray(target)) return healed;
+	if (target.length === 0) {
+		const { target: _empty, ...rest } = record;
+		return rest;
+	}
+	if (!graphNodes) return healed;
+	const list = graphNodes();
+	const normalized = target.map((t) =>
+		typeof t === "string" ? (resolveTargetId(t, list) ?? t) : t,
+	);
+	if (normalized.every((t, i) => t === target[i])) return healed;
+	return { ...record, target: normalized };
+}
+
 export function problemTool(
 	gate: PracticeGate,
 	graphNodes?: PracticeToolContext["graphNodes"],
@@ -88,31 +123,8 @@ export function problemTool(
 			"reveal needs no new field). Only one problem may be active — conclude it before posing the next.",
 		parameters: problemInputObject,
 		executionMode: "sequential",
-		prepareArguments: (args: unknown) => {
-			const healed = healEncodedArguments(args, problemInputObject);
-			// TARGET NORMALIZATION (owner round 9): names silently become ids —
-			// the RECORD carries canonical ids (the mastery trace groups on
-			// them); unresolvable strings pass through for execute to reject.
-			// UNTAGGED PROBLEMS (owner round 12): an explicit empty list is
-			// the model saying "no targets" — healed AWAY, so the record's
-			// canonical form is tagged-or-absent, never [].
-			if (!graphNodes) {
-				const bare = (healed as { target?: unknown }).target;
-				return Array.isArray(bare) && bare.length === 0
-					? ({ ...(healed as Record<string, unknown>), target: undefined } as never)
-					: (healed as never);
-			}
-			const target = (healed as { target?: unknown }).target;
-			if (!Array.isArray(target) || target.length === 0) {
-				return { ...(healed as Record<string, unknown>), target: undefined } as never;
-			}
-			const list = graphNodes();
-			const normalized = target.map((t) =>
-				typeof t === "string" ? (resolveTargetId(t, list) ?? t) : t,
-			);
-			if (normalized.every((t, i) => t === target[i])) return healed as never;
-			return { ...(healed as Record<string, unknown>), target: normalized } as never;
-		},
+		prepareArguments: (args: unknown) =>
+			preparePracticeProblemArguments(args, problemInputObject, graphNodes) as never,
 		execute: async (_toolCallId, input) => {
 			return admitPracticeProblem(gate, input, graphNodes) ?? problemResult();
 		},
