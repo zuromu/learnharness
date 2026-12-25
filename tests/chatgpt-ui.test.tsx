@@ -63,6 +63,17 @@ test("plan plus unknown graph rows keep the existing unknown suffix without fabr
  assert(!document.body.textContent?.includes("$0.00"));
 });
 
+test("a plan run that stopped before its audit is not listed as unpriced", async () => {
+ const step = { inputTokens: 100, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 };
+ const stages = { extractor: { model: "chatgpt:gpt-5", steps: [step] }, auditor: { model: "unknown", steps: [] } };
+ const costs = graphCostSummary({ chats: [{ title: "Scratch", extractions: [{ startedAt: 1, at: "2026-10-24T00:00:00Z", durationMs: 1, stages }] }], sources: [] });
+ assert.equal(costs.unpricedRuns, 0);
+ await mount(<GraphCostControl costs={costs} />);
+ await act(async () => { document.querySelector("button")!.click(); });
+ assert.equal(document.querySelector(".border-t .shrink-0.tabular-nums")?.textContent, "ChatGPT");
+ assert(!document.body.textContent?.includes("unpriced"));
+});
+
 test("root-lifetime safe bridge publishes with Connections unmounted; commands/panel pushes do not duplicate global signals", async () => {
  let pushes: (() => void)[] = [], subscriptions = 0, unsubscriptions = 0, fetches = 0;
  const safe: ChatGPTStatus = { available: true, pending: false, allowBackgroundUse: false, activeId: "a", accounts: [{ id: "a", email: "dummy@example.invalid", registration: "oaiapp_dummy", connected: true, planEnabled: true }], error: null };

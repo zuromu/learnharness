@@ -86,6 +86,31 @@ describe("graphCostSummary (the cost pill's fold)", () => {
 		assert.equal(s.unpricedRuns, 1); // run-level: only the both-stages run
 	});
 
+	test("a stage that never ran is not an unpriced model", () => {
+		// A run that stops before its audit logs the auditor with no steps.
+		const never = { model: "unknown", steps: [] };
+		const stopped = extractionRun(100, PRICED, PRICED);
+		stopped.stages.auditor = never;
+		const s = graphCostSummary({ chats: [{ title: "stopped", extractions: [stopped] }], sources: [] });
+		assert.equal(s.stages.audit.unpricedRuns, 0);
+		assert.equal(s.stages.audit.runs, 0); // nor a known-zero one
+		assert.equal(s.stages.extraction.runs, 1);
+		assert.equal(s.totalDollars, callCost(step(1000, 200), PRICED)!);
+
+		const cancelled = { ...stopped, stages: { extractor: never, auditor: never } };
+		const none = graphCostSummary({ chats: [{ title: "cancelled", extractions: [cancelled] }], sources: [] });
+		assert.equal(none.unpricedRuns, 0);
+		assert.equal(none.runs[0]!.dollars, null);
+	});
+
+	test("a record without stage usage still counts as unpriced", () => {
+		const { stages: _stages, ...legacy } = extractionRun(100, PRICED, PRICED);
+		const s = graphCostSummary({ chats: [{ title: "old", extractions: [legacy as ExtractionRunUsage] }], sources: [] });
+		assert.equal(s.unpricedRuns, 1);
+		assert.equal(s.stages.extraction.unpricedRuns, 1);
+		assert.equal(s.stages.audit.unpricedRuns, 1);
+	});
+
 	test("recent runs cap: newest survive", () => {
 		const extractions = [1, 2, 3, 4].map((n) => extractionRun(n * 100, PRICED, PRICED));
 		const s = graphCostSummary({

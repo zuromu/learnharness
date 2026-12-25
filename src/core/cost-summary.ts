@@ -17,7 +17,7 @@
  * barrel so the pill/panel components carry no cost math.
  */
 
-import type { CallUsage, EmissionStats, ExtractionRunUsage } from "./contracts.ts";
+import type { CallUsage, EmissionStats, ExtractionRunUsage, ExtractionStageUsage } from "./contracts.ts";
 import { sumSteps, isSubscriptionModel, subscriptionLabels, type CallPricer } from "./prices.ts";
 
 /** One pipeline stage's cumulative cost across every run. */
@@ -47,8 +47,10 @@ export interface RecentRun {
 	kind: "extraction";
 	/** Chat title / source file path / fixed label for naming runs. */
 	title: string;
-	/** Whole-run inferred USD; null only when EVERY stage is unpriced. */
+	/** Whole-run inferred USD; null when no stage has a price (unpriced, on a plan, or never ran). */
 	dollars: number | null;
+	/** Stages that ran on a model with no price; absent when none did. */
+	unpricedStages?: number;
 	tokens: CallUsage;
 	/** What the run merged into the graph; absent on failed runs. */
 	merged?: EmissionStats;
@@ -128,28 +130,33 @@ export function graphCostSummary(input: CostSummaryInput, price: CallPricer): Gr
 
 	const foldExtractionRun = (run: ExtractionRunUsage, title: string) => {
 		const stages = run.stages ?? { extractor: { model: "unknown", steps: [] }, auditor: { model: "unknown", steps: [] } };
+		// A run that stops early logs its remaining stages with no steps: no
+		// model call is on record there, so they are neither priced nor
+		// unpriced. Records without `stages` did spend, just an unknown amount.
+		const ran = (stage: ExtractionStageUsage) => !run.stages || stage.steps.length > 0 || isSubscriptionModel(stage.model);
+		let unpricedStages = 0;
 		// Per-stage: tokens always count; dollars only when priced.
-		extraction.runs++;
+		if (ran(stages.extractor)) extraction.runs++;
 		mergeTokens(extraction.tokens, stages.extractor.steps);
 		const extDollars = stageDollars(stages.extractor.model, stages.extractor.steps, price);
 		if (isSubscriptionModel(stages.extractor.model)) {
 			extraction.subscriptionRuns = (extraction.subscriptionRuns ?? 0) + 1;
 			extraction.subscriptionProviders = [...new Set([...(extraction.subscriptionProviders ?? []), ...subscriptionLabels([stages.extractor.model])])];
 		}
-		else if (extDollars === null) extraction.unpricedRuns++;
-		else extraction.dollars += extDollars;
+		else if (extDollars !== null) extraction.dollars += extDollars;
+		else if (ran(stages.extractor)) { extraction.unpricedRuns++; unpricedStages++; }
 
-		audit.runs++;
+		if (ran(stages.auditor)) audit.runs++;
 		mergeTokens(audit.tokens, stages.auditor.steps);
 		const audDollars = stageDollars(stages.auditor.model, stages.auditor.steps, price);
 		if (isSubscriptionModel(stages.auditor.model)) {
 			audit.subscriptionRuns = (audit.subscriptionRuns ?? 0) + 1;
 			audit.subscriptionProviders = [...new Set([...(audit.subscriptionProviders ?? []), ...subscriptionLabels([stages.auditor.model])])];
 		}
-		else if (audDollars === null) audit.unpricedRuns++;
-		else audit.dollars += audDollars;
+		else if (audDollars !== null) audit.dollars += audDollars;
+		else if (ran(stages.auditor)) { audit.unpricedRuns++; unpricedStages++; }
 
-		// Run-level: null only when EVERY stage is unpriced.
+		// Run-level: null when no stage has a price.
 		const allStages: Array<number | null> = [extDollars, audDollars];
 		const runDollars = allStages.every((d) => d === null)
 			? null
@@ -164,6 +171,7 @@ export function graphCostSummary(input: CostSummaryInput, price: CallPricer): Gr
 			kind: "extraction",
 			title,
 			dollars: runDollars,
+			...(unpricedStages ? { unpricedStages } : {}),
 			tokens: sumSteps(allSteps),
 			...(run.stats ? { merged: run.stats } : {}),
 		});
@@ -180,7 +188,7 @@ export function graphCostSummary(input: CostSummaryInput, price: CallPricer): Gr
 	const capped = runs.slice(0, input.recentCap ?? 10);
 
 	// A run is "unpriced" when it billed nothing countable at all.
-	const unpricedRuns = runs.filter((r) => r.dollars === null && (r.subscriptionRuns ?? 0) < 2).length;
+	const unpricedRuns = runs.filter((r) => r.dollars === null && r.unpricedStages).length;
 	const subscriptionRuns = (extraction.subscriptionRuns ?? 0) + (audit.subscriptionRuns ?? 0);
 	return {
 		...(subscriptionRuns ? { subscriptionRuns, subscriptionProviders: [...new Set([...(extraction.subscriptionProviders ?? []), ...(audit.subscriptionProviders ?? [])])] } : {}),
