@@ -47,7 +47,7 @@ export interface RecentRun {
 	kind: "extraction";
 	/** Chat title / source file path / fixed label for naming runs. */
 	title: string;
-	/** Whole-run inferred USD; null only when EVERY stage is unpriced. */
+	/** Whole-run inferred USD; null when no stage has a price (unpriced, on a plan, or never ran). */
 	dollars: number | null;
 	/** Stages that ran on a model with no price; absent when none did. */
 	unpricedStages?: number;
@@ -156,7 +156,7 @@ export function graphCostSummary(input: CostSummaryInput, price: CallPricer): Gr
 		else if (audDollars !== null) audit.dollars += audDollars;
 		else if (ran(stages.auditor)) { audit.unpricedRuns++; unpricedStages++; }
 
-		// Run-level: null only when EVERY stage is unpriced.
+		// Run-level: null when no stage has a price.
 		const allStages: Array<number | null> = [extDollars, audDollars];
 		const runDollars = allStages.every((d) => d === null)
 			? null
