@@ -51,18 +51,31 @@ function truncate(text: string): string {
 	return `${text.slice(0, MAX_CONTENT_CHARS)}\n\n[Truncated at ${MAX_CONTENT_CHARS} characters]`;
 }
 
+function combinedFetchSignal(signal?: AbortSignal): AbortSignal {
+	const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+	return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
 /** Jina Reader fallback for JS-rendered pages (address-checked and size-capped). */
-async function fetchViaJina(url: string): Promise<string | null> {
+async function fetchViaJina(url: string, signal?: AbortSignal): Promise<string | null> {
+	if (signal?.aborted) throw new Error("Operation aborted");
 	try {
 		const res = await safeFetch(`https://r.jina.ai/${url}`, {
 			headers: { Accept: "text/markdown", "X-No-Cache": "true" },
-			signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+			signal: combinedFetchSignal(signal),
 		});
+		if (signal?.aborted) {
+			await res.body?.cancel().catch(() => undefined);
+			throw new Error("Operation aborted");
+		}
 		if (!res.ok) {
 			await res.body?.cancel().catch(() => undefined);
 			return null;
 		}
-		const content = new TextDecoder().decode(await readBoundedBytes(res, MAX_RESPONSE_BYTES, "Response too large"));
+		const content = new TextDecoder().decode(
+			await readBoundedBytes(res, MAX_RESPONSE_BYTES, "Response too large", signal),
+		);
+		if (signal?.aborted) throw new Error("Operation aborted");
 		const marker = "Markdown Content:";
 		const start = content.indexOf(marker);
 		if (start < 0) return null;
@@ -70,6 +83,7 @@ async function fetchViaJina(url: string): Promise<string | null> {
 		if (markdown.length < MIN_USEFUL_CONTENT || markdown.startsWith("Loading...")) return null;
 		return markdown;
 	} catch {
+		if (signal?.aborted) throw new Error("Operation aborted");
 		return null;
 	}
 }
@@ -83,15 +97,20 @@ function htmlToMarkdown(html: string): { title: string; content: string } | null
 	return { title: article.title ?? "", content: markdown };
 }
 
-async function fetchAndExtract(url: string): Promise<string> {
+async function fetchAndExtract(url: string, signal?: AbortSignal): Promise<string> {
+	if (signal?.aborted) throw new Error("Operation aborted");
 	const resp = await safeFetch(url, {
 		headers: {
 			"User-Agent": USER_AGENT,
 			Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 			"Accept-Language": "en-US,en;q=0.9",
 		},
-		signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+		signal: combinedFetchSignal(signal),
 	});
+	if (signal?.aborted) {
+		await resp.body?.cancel().catch(() => undefined);
+		throw new Error("Operation aborted");
+	}
 	if (!resp.ok) {
 		await resp.body?.cancel().catch(() => undefined);
 		throw new Error(`HTTP ${resp.status} ${resp.statusText}`);
@@ -114,7 +133,10 @@ async function fetchAndExtract(url: string): Promise<string> {
 		await resp.body?.cancel().catch(() => undefined);
 		throw new Error(`Unsupported content type: ${contentType.split(";")[0]}`);
 	}
-	const text = new TextDecoder().decode(await readBoundedBytes(resp, MAX_RESPONSE_BYTES, "Response too large"));
+	const text = new TextDecoder().decode(
+		await readBoundedBytes(resp, MAX_RESPONSE_BYTES, "Response too large", signal),
+	);
+	if (signal?.aborted) throw new Error("Operation aborted");
 	if (!normalizedContentType.includes("html")) return `${sourceLine}\n\n${truncate(text)}`; // plain text / markdown / code
 
 	const extracted = htmlToMarkdown(text);
@@ -123,7 +145,7 @@ async function fetchAndExtract(url: string): Promise<string> {
 		return header + truncate(extracted.content);
 	}
 	// Readability failed — likely JS-rendered. Try Jina Reader.
-	const jina = await fetchViaJina(url);
+	const jina = await fetchViaJina(url, signal);
 	if (jina) return truncate(jina);
 	throw new Error("Could not extract readable content (the page may be JavaScript-rendered)");
 }
@@ -149,7 +171,8 @@ export function createWebTools(search: () => SearchProvider | null): Record<stri
 			description: "Search the web. One search per call — use one call per search angle. " +
 				"Returns an array of results with title, url, and snippet.",
 			parameters: webSearchInput,
-			execute: serverExecute("web_search", webSearchInput, async ({ query, count }): Promise<WebSearchResult[] | string> => {
+			execute: serverExecute("web_search", webSearchInput, async ({ query, count }, { signal }): Promise<WebSearchResult[] | string> => {
+				if (signal?.aborted) throw new Error("Operation aborted");
 				const provider = search();
 				if (!provider) {
 					return (
@@ -158,8 +181,11 @@ export function createWebTools(search: () => SearchProvider | null): Record<stri
 					);
 				}
 				try {
-					return await provider.search(query, count ?? 5);
+					const hits = await provider.search(query, count ?? 5, signal);
+					if (signal?.aborted) throw new Error("Operation aborted");
+					return hits;
 				} catch (err) {
+					if (signal?.aborted) throw new Error("Operation aborted");
 					return `web_search failed: ${err instanceof Error ? err.message : String(err)}`;
 				}
 			}),
@@ -172,7 +198,8 @@ export function createWebTools(search: () => SearchProvider | null): Record<stri
 				"Fetch a web page and extract its readable content as markdown (Readability). " +
 				"Handles HTML pages and plain text; JS-rendered pages fall back to a reader service.",
 			parameters: webFetchInput,
-			execute: serverExecute("web_fetch", webFetchInput, async ({ url }): Promise<string> => {
+			execute: serverExecute("web_fetch", webFetchInput, async ({ url }, { signal }): Promise<string> => {
+				if (signal?.aborted) throw new Error("Operation aborted");
 				try {
 					const parsed = new URL(url);
 					// URL.protocol carries a TRAILING COLON ("https:", WHATWG) — the
@@ -185,8 +212,9 @@ export function createWebTools(search: () => SearchProvider | null): Record<stri
 					return `web_fetch failed: invalid URL "${url}"`;
 				}
 				try {
-					return await fetchAndExtract(url);
+					return await fetchAndExtract(url, signal);
 				} catch (err) {
+					if (signal?.aborted) throw new Error("Operation aborted");
 					return `web_fetch failed for ${url}: ${err instanceof Error ? err.message : String(err)}`;
 				}
 			}),

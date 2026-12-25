@@ -66,6 +66,8 @@ function runWithAbortGuard<T>(
 	const timeoutMs = toolTimeoutMs.current;
 	const timer = setTimeout(() => controller.abort(), timeoutMs);
 	const humanTimeout = timeoutMs >= 1_000 ? `${Math.round(timeoutMs / 1000)}s` : `${timeoutMs}ms`;
+	const timeoutError = () =>
+		new Error(`Tool "${toolName}" timed out after ${humanTimeout} — the result was discarded`);
 	let graceTimer: ReturnType<typeof setTimeout> | undefined;
 	const cleanup = () => {
 		clearTimeout(timer);
@@ -85,14 +87,7 @@ function runWithAbortGuard<T>(
 			// reject, so abort KILLS a stuck tool without racing away a
 			// graceful one's partial result.
 			graceTimer = setTimeout(
-				() =>
-					reject(
-						new Error(
-							parent?.aborted
-								? "Operation aborted"
-								: `Tool "${toolName}" timed out after ${humanTimeout} — the result was discarded`,
-						),
-					),
+				() => reject(parent?.aborted ? new Error("Operation aborted") : timeoutError()),
 				TOOL_ABORT_GRACE_MS,
 			);
 		};
@@ -102,7 +97,9 @@ function runWithAbortGuard<T>(
 			.then(() => run(controller.signal))
 			.then(
 				(v) => settle(() => resolve(v)),
-				(e) => settle(() => reject(e)),
+				// A tool that throws on its signal cannot tell a timeout from
+				// an abort, so the timeout message is set here.
+				(e) => settle(() => reject(controller.signal.aborted && !parent?.aborted ? timeoutError() : e)),
 			);
 	})
 		.finally(cleanup);
