@@ -86,7 +86,8 @@ export async function PUT(req: Request, { params }: { params: Promise<{ id: stri
  *
  * Gates are the server orchestration's (server/chats.ts deleteChatSession):
  * 409 while a turn or background job is running, 503 while the session's
- * extraction is winding down after its abort — both retryable. The
+ * extraction is winding down after its abort — both retryable. 500 when
+ * the session file could not be removed; deleting again finishes it. The
  * response carries what was removed plus the new graphRevision (the
  * version stamp the UI polls to refetch clusters/layout).
  */

@@ -260,6 +260,164 @@ describe("web_search on the injected port (web.ts)", () => {
 			safeFetchOverride.current = undefined;
 		}
 	});
+
+	it("web_fetch forwards aborts to safeFetch, cancels stalled bodies, and skips Jina after abort", async () => {
+		const { web_fetch } = createWebTools(() => null);
+
+		// 1. Pre-aborted signal must reject without calling safeFetch.
+		const preUrls: string[] = [];
+		safeFetchOverride.current = async (input) => {
+			preUrls.push(input);
+			return new Response("unexpected", { headers: { "content-type": "text/plain" } });
+		};
+		try {
+			const preAborted = new AbortController();
+			preAborted.abort();
+			await assert.rejects(
+				web_fetch!.execute!("c-pre-abort", { url: "https://example.com/pre" }, preAborted.signal),
+				/Operation aborted/,
+			);
+			assert.equal(preUrls.length, 0);
+		} finally {
+			safeFetchOverride.current = undefined;
+		}
+
+		// 2. Aborting mid-fetch aborts the forwarded signal and rejects instead of returning a failure string.
+		const fetchAc = new AbortController();
+		const fetchUrls: string[] = [];
+		const seenSignals: Array<AbortSignal | undefined> = [];
+		safeFetchOverride.current = async (input, init) => {
+			fetchUrls.push(input);
+			seenSignals.push(init.signal ?? undefined);
+			return await new Promise<Response>((_resolve, reject) => {
+				init.signal?.addEventListener("abort", () => reject(new Error("aborted by signal")), { once: true });
+			});
+		};
+		try {
+			const pending = web_fetch!.execute!("c-mid-fetch", { url: "https://example.com/slow" }, fetchAc.signal);
+			setTimeout(() => fetchAc.abort(), 15);
+			await assert.rejects(pending, /Operation aborted/);
+			assert.deepEqual(fetchUrls, ["https://example.com/slow"]);
+			assert.equal(seenSignals[0]?.aborted, true);
+		} finally {
+			safeFetchOverride.current = undefined;
+		}
+
+		// 3. Aborting while reading a stalled response body cancels the stream and rejects.
+		let bodyCancelled = false;
+		const bodyAc = new AbortController();
+		let sentOnce = false;
+		const slowBody = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				if (!sentOnce) {
+					sentOnce = true;
+					controller.enqueue(new TextEncoder().encode("partial"));
+				}
+			},
+			cancel() {
+				bodyCancelled = true;
+			},
+		});
+		safeFetchOverride.current = async () =>
+			new Response(slowBody, { headers: { "content-type": "text/plain" } });
+		try {
+			const pending = web_fetch!.execute!("c-mid-body", { url: "https://example.com/stream" }, bodyAc.signal);
+			setTimeout(() => bodyAc.abort(), 15);
+			await assert.rejects(pending, /Operation aborted/);
+			assert.equal(bodyCancelled, true);
+		} finally {
+			safeFetchOverride.current = undefined;
+		}
+
+		// 4. Aborting during the Jina fallback aborts the Jina request and rejects instead of reporting unreadable HTML.
+		const jinaAc = new AbortController();
+		const jinaCalls: string[] = [];
+		let jinaSignal: AbortSignal | undefined;
+		safeFetchOverride.current = async (input, init) => {
+			jinaCalls.push(input);
+			if (input === "https://example.com/spa-abort") {
+				return new Response("<html><body><div id=\"root\"></div></body></html>", {
+					headers: { "content-type": "text/html" },
+				});
+			}
+			jinaSignal = init.signal ?? undefined;
+			return await new Promise<Response>((_resolve, reject) => {
+				init.signal?.addEventListener("abort", () => reject(new Error("jina aborted")), { once: true });
+				jinaAc.abort();
+			});
+		};
+		try {
+			const pending = web_fetch!.execute!("c-jina-abort", { url: "https://example.com/spa-abort" }, jinaAc.signal);
+			await assert.rejects(pending, /Operation aborted/);
+			assert.deepEqual(jinaCalls, ["https://example.com/spa-abort", "https://r.jina.ai/https://example.com/spa-abort"]);
+			assert.equal(jinaSignal?.aborted, true);
+		} finally {
+			safeFetchOverride.current = undefined;
+		}
+
+		// 5. Aborting after the initial SPA body arrives skips the Jina fallback completely.
+		const skipJinaAc = new AbortController();
+		const skipJinaCalls: string[] = [];
+		safeFetchOverride.current = async (input) => {
+			skipJinaCalls.push(input);
+			let sent = false;
+			const htmlBody = new ReadableStream<Uint8Array>({
+				pull(controller) {
+					if (!sent) {
+						sent = true;
+						controller.enqueue(new TextEncoder().encode("<html><body><div id=\"root\"></div></body></html>"));
+						skipJinaAc.abort();
+						controller.close();
+					}
+				},
+			});
+			return new Response(htmlBody, { headers: { "content-type": "text/html" } });
+		};
+		try {
+			await assert.rejects(
+				web_fetch!.execute!("c-skip-jina", { url: "https://example.com/spa-skip-jina" }, skipJinaAc.signal),
+				/Operation aborted/,
+			);
+			assert.deepEqual(skipJinaCalls, ["https://example.com/spa-skip-jina"]);
+		} finally {
+			safeFetchOverride.current = undefined;
+		}
+	});
+
+	it("web_search forwards abort signals to the provider and rejects on abort", async () => {
+		let receivedSignal: AbortSignal | undefined;
+		let calls = 0;
+		const provider: SearchProvider = {
+			id: "tavily",
+			async search(_query, _count, signal) {
+				calls++;
+				receivedSignal = signal;
+				return await new Promise<SearchHit[]>((_resolve, reject) => {
+					if (signal?.aborted) {
+						reject(new Error("aborted"));
+						return;
+					}
+					signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+				});
+			},
+		};
+		const { web_search } = createWebTools(() => provider);
+
+		const preAborted = new AbortController();
+		preAborted.abort();
+		await assert.rejects(
+			web_search!.execute!("c-search-pre", { query: "q" }, preAborted.signal),
+			/Operation aborted/,
+		);
+		assert.equal(calls, 0);
+
+		const midAbort = new AbortController();
+		const pending = web_search!.execute!("c-search-mid", { query: "q" }, midAbort.signal);
+		setTimeout(() => midAbort.abort(), 15);
+		await assert.rejects(pending, /Operation aborted/);
+		assert.equal(calls, 1);
+		assert.equal(receivedSignal?.aborted, true);
+	});
 });
 
 describe("keyless researcher loop", () => {

@@ -12,7 +12,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { createPdfReadTools } from "../src/agent/tools/pdf-read.ts";
-import { createAddressCheckedAgent, isPublicAddress, safeFetch } from "../src/agent/tools/safe-fetch.ts";
+import { createAddressCheckedAgent, isPublicAddress, readBoundedBytes, safeFetch } from "../src/agent/tools/safe-fetch.ts";
 import { createWebTools } from "../src/agent/tools/web.ts";
 
 function server(host: string, handler: http.RequestListener) {
@@ -119,5 +119,48 @@ describe("redirects are checked at every hop", () => {
 			ok.close();
 			await agent.close();
 		}
+	});
+});
+
+describe("readBoundedBytes abort handling", () => {
+	it("cancels the body and rejects immediately when the signal is already aborted", async () => {
+		let cancelled = false;
+		const body = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(new Uint8Array([1, 2, 3]));
+			},
+			cancel() {
+				cancelled = true;
+			},
+		});
+		const ac = new AbortController();
+		ac.abort();
+		await assert.rejects(
+			readBoundedBytes(new Response(body), 1024, "too large", ac.signal),
+			{ name: "AbortError" },
+		);
+		assert.equal(cancelled, true);
+	});
+
+	it("cancels an in-flight stream and rejects when aborted mid-read", async () => {
+		let cancelled = false;
+		let pullCount = 0;
+		const body = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				pullCount++;
+				if (pullCount === 1) {
+					controller.enqueue(new Uint8Array([1, 2, 3]));
+				}
+				// Stall after the first chunk so the abort fires while awaiting reader.read().
+			},
+			cancel() {
+				cancelled = true;
+			},
+		});
+		const ac = new AbortController();
+		const reading = readBoundedBytes(new Response(body), 1024, "too large", ac.signal);
+		setTimeout(() => ac.abort(), 15);
+		await assert.rejects(reading, { name: "AbortError" });
+		assert.equal(cancelled, true);
 	});
 });

@@ -79,6 +79,19 @@ describe("serverExecute abort + timeout guard", () => {
 		await assert.rejects(pi.execute("c3", {}), /timed out/);
 	});
 
+	it("a tool that rejects on its signal reports a timeout as a timeout and an abort as an abort", async () => {
+		const execute = serverExecute("probe", probeSchema, (_input: unknown, ctx: ToolExecuteContext) =>
+			new Promise<string>((_resolve, reject) => {
+				ctx.signal!.addEventListener("abort", () => reject(new Error("Operation aborted")), { once: true });
+			}));
+		const ac = new AbortController();
+		const pending = execute("c3b", {}, ac.signal);
+		setImmediate(() => ac.abort());
+		await assert.rejects(pending, /Operation aborted/);
+		toolTimeoutMs.current = 50;
+		await assert.rejects(execute("c3c", {}), /Tool "probe" timed out after 50ms/);
+	});
+
 	it("a pre-aborted run rejects immediately with pi's wording", async () => {
 		const ac = new AbortController();
 		ac.abort();

@@ -376,6 +376,29 @@ describe("grep (pi port)", () => {
 		const out = await runText(grepTool, { pattern: "zzzz", path: FIXTURE });
 		assert.equal(out, "No matches found");
 	});
+
+	it("a named file it cannot search is an error, never \"No matches found\"", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "lh-grep-named-"));
+		try {
+			const files: Array<[string, string | Buffer, RegExp]> = [
+				["data.bin", Buffer.from("needle\0"), /Binary file/],
+				["lecture.pdf", "%PDF-1.7\nneedle\n", /PDF/],
+				// the PDF reason wins over the size reason
+				["big.pdf", `%PDF-1.7\nneedle\n${"x".repeat(2 * 1024 * 1024)}`, /PDF/],
+				["big.txt", `needle\n${"x".repeat(2 * 1024 * 1024)}`, /too large/],
+			];
+			for (const [name, content, reason] of files) {
+				const file = path.join(dir, name);
+				await fs.writeFile(file, content);
+				await assert.rejects(async () => grepTool.execute!("c", { pattern: "needle", path: file }), reason, name);
+			}
+			// A folder search still skips what it cannot search.
+			await fs.writeFile(path.join(dir, "notes.md"), "needle\n");
+			assert.equal(await runText(grepTool, { pattern: "needle", path: dir, glob: "*.{bin,txt,md}" }), "notes.md:1: needle");
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("read (home-anchored re-port)", () => {

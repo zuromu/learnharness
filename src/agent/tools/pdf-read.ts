@@ -103,7 +103,8 @@ export function createPdfReadTools(dir: string): Record<string, AgentTool<any>> 
 				"(short ≤10 pages, medium ≤40, long), and flagged (math/image-heavy) pages. " +
 				"Then read it with pdf_extract / pdf_search. Use when web_fetch reports a URL is a PDF.",
 			parameters: pdfFetchInput,
-			execute: serverExecute("web_fetch_pdf", pdfFetchInput, async ({ url }): Promise<PdfFetchSummary | string> => {
+			execute: serverExecute("web_fetch_pdf", pdfFetchInput, async ({ url }, { signal }): Promise<PdfFetchSummary | string> => {
+				if (signal?.aborted) throw new Error("Operation aborted");
 				try {
 					const parsed = new URL(url);
 					if (parsed.protocol !== "http:" && parsed.protocol !== "https:")
@@ -111,30 +112,45 @@ export function createPdfReadTools(dir: string): Record<string, AgentTool<any>> 
 				} catch {
 					return `web_fetch_pdf failed: invalid URL "${url}"`;
 				}
+				const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+				const fetchSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+				let filePath: string | undefined;
 				try {
 					const resp = await safeFetch(url, {
 						headers: {
 							"User-Agent": USER_AGENT,
 							Accept: "application/pdf,application/octet-stream,*/*",
 						},
-						signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+						signal: fetchSignal,
 					});
-					if (!resp.ok) throw new Error(`HTTP ${resp.status} ${resp.statusText}`);
+					if (signal?.aborted) {
+						await resp.body?.cancel().catch(() => undefined);
+						throw new Error("Operation aborted");
+					}
+					if (!resp.ok) {
+						await resp.body?.cancel().catch(() => undefined);
+						throw new Error(`HTTP ${resp.status} ${resp.statusText}`);
+					}
 					const contentType = resp.headers.get("content-type") ?? "";
 					if (!/application\/pdf/i.test(contentType) && !/\.pdf(\?|$)/i.test(parsedPathname(url))) {
+						await resp.body?.cancel().catch(() => undefined);
 						throw new Error(`Not a PDF (content-type ${contentType.split(";")[0] || "unknown"})`);
 					}
-					const bytes = await readBoundedBytes(resp, MAX_PDF_BYTES, "PDF too large (over 25 MB)");
+					const bytes = await readBoundedBytes(resp, MAX_PDF_BYTES, "PDF too large (over 25 MB)", signal);
+					if (signal?.aborted) throw new Error("Operation aborted");
 					if (bytes.length === 0) throw new Error("Empty response");
-					const filePath = path.join(dir, pdfFileName(url));
-					await fs.writeFile(filePath, bytes);
+					filePath = path.join(dir, pdfFileName(url));
+					await fs.writeFile(filePath, bytes, { signal });
+					if (signal?.aborted) throw new Error("Operation aborted");
 					try {
 						await pdfProbe(filePath);
 					} catch {
-						await fs.rm(filePath, { force: true });
+						if (signal?.aborted) throw new Error("Operation aborted");
 						throw new Error("The download is not a readable PDF");
 					}
+					if (signal?.aborted) throw new Error("Operation aborted");
 					const info = await pdfInfo(filePath);
+					if (signal?.aborted) throw new Error("Operation aborted");
 					const summary: PdfFetchSummary = {
 						path: filePath,
 						url,
@@ -145,6 +161,8 @@ export function createPdfReadTools(dir: string): Record<string, AgentTool<any>> 
 					};
 					return summary;
 				} catch (err) {
+					if (filePath) await fs.rm(filePath, { force: true }).catch(() => undefined);
+					if (signal?.aborted) throw new Error("Operation aborted");
 					return `web_fetch_pdf failed for ${url}: ${err instanceof Error ? err.message : String(err)}`;
 				}
 			}),
@@ -156,11 +174,13 @@ export function createPdfReadTools(dir: string): Record<string, AgentTool<any>> 
 			description:
 				"Triage a downloaded PDF: page count plus per-page signals (text_length, image_count, math_density).",
 			parameters: pdfPathInput,
-			execute: serverExecute("pdf_info", pdfPathInput, async ({ path: filePath }) => {
+			execute: serverExecute("pdf_info", pdfPathInput, async ({ path: filePath }, { signal }) => {
+				if (signal?.aborted) throw new Error("Operation aborted");
 				const scoped = scopedPath(dir, filePath);
 				if (!scoped) return `pdf_info failed: path must stay inside this job's download dir`;
 				try {
 					const info = await pdfInfo(scoped);
+					if (signal?.aborted) throw new Error("Operation aborted");
 					return {
 						page_count: info.page_count,
 						mean_text_length: info.mean_text_length,
@@ -168,6 +188,7 @@ export function createPdfReadTools(dir: string): Record<string, AgentTool<any>> 
 						pages: info.pages,
 					};
 				} catch (err) {
+					if (signal?.aborted) throw new Error("Operation aborted");
 					return `pdf_info failed: ${err instanceof Error ? err.message : String(err)}`;
 				}
 			}),
@@ -180,12 +201,16 @@ export function createPdfReadTools(dir: string): Record<string, AgentTool<any>> 
 				"Extract text from pages of a downloaded PDF (spec: 'all', '1-5', '1,3,7', '3'). " +
 				"Use pdf_info first; narrow the spec for big documents.",
 			parameters: pdfExtractInput,
-			execute: serverExecute("pdf_extract", pdfExtractInput, async ({ path: filePath, pages }) => {
+			execute: serverExecute("pdf_extract", pdfExtractInput, async ({ path: filePath, pages }, { signal }) => {
+				if (signal?.aborted) throw new Error("Operation aborted");
 				const scoped = scopedPath(dir, filePath);
 				if (!scoped) return `pdf_extract failed: path must stay inside this job's download dir`;
 				try {
-					return await pdfExtract(scoped, pages);
+					const text = await pdfExtract(scoped, pages);
+					if (signal?.aborted) throw new Error("Operation aborted");
+					return text;
 				} catch (err) {
+					if (signal?.aborted) throw new Error("Operation aborted");
 					return `pdf_extract failed: ${err instanceof Error ? err.message : String(err)}`;
 				}
 			}),
@@ -196,13 +221,16 @@ export function createPdfReadTools(dir: string): Record<string, AgentTool<any>> 
 			label: "pdf_search",
 			description: "Find text in a downloaded PDF — returns the pages and contexts that hit.",
 			parameters: pdfSearchInput,
-			execute: serverExecute("pdf_search", pdfSearchInput, async ({ path: filePath, query }) => {
+			execute: serverExecute("pdf_search", pdfSearchInput, async ({ path: filePath, query }, { signal }) => {
+				if (signal?.aborted) throw new Error("Operation aborted");
 				const scoped = scopedPath(dir, filePath);
 				if (!scoped) return `pdf_search failed: path must stay inside this job's download dir`;
 				try {
 					const { hits } = await pdfSearch(scoped, query, { literal: true });
+					if (signal?.aborted) throw new Error("Operation aborted");
 					return { hits };
 				} catch (err) {
+					if (signal?.aborted) throw new Error("Operation aborted");
 					return `pdf_search failed: ${err instanceof Error ? err.message : String(err)}`;
 				}
 			}),

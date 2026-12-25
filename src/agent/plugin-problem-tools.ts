@@ -3,9 +3,7 @@ import { randomUUID } from "node:crypto";
 import { createPluginProblemParameters, validatePluginProblemInput, readPluginProblemSnapshot,
   type NativePluginProblemDefinition, type PluginProblemSnapshot } from "../core/plugin-problems.ts";
 import { freezePluginQuestionValue } from "../core/plugin-questions.ts";
-import { resolveTargetId } from "../core/chains.ts";
-import { admitPracticeProblem, type PracticeGate, type PracticeToolContext } from "./tools/practice.ts";
-import { healEncodedArguments } from "./tools/heal.ts";
+import { admitPracticeProblem, preparePracticeProblemArguments, type PracticeGate, type PracticeToolContext } from "./tools/practice.ts";
 import { invalidInputResult, problemResult } from "./tool-execute.ts";
 
 export interface NativePluginProblemContribution {
@@ -24,10 +22,7 @@ export function pluginProblemTools(contributions: readonly NativePluginProblemCo
       parameters, executionMode: "sequential" as const,
       prepareArguments(args: unknown) {
         contribution.requireActive();
-        const healed = healEncodedArguments(args, parameters) as Record<string, unknown>;
-        if (!graphNodes || !Array.isArray(healed.target)) return healed;
-        const nodes = graphNodes();
-        return { ...healed, target: healed.target.map(target => typeof target === "string" ? resolveTargetId(target, nodes) ?? target : target) };
+        return preparePracticeProblemArguments(args, parameters, graphNodes);
       },
       async execute(_toolCallId: string, input: unknown, signal?: AbortSignal) {
         contribution.requireActive();
