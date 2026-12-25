@@ -38,6 +38,10 @@ test("known zero, mixed priced/unknown, and subscription headline semantics stay
 	assert.match(headline([plan, zero]), />\$0\.00 \+ ChatGPT<\/button>/);
 });
 
+test("a run cancelled before any model call shows no cost, not zero dollars", () => {
+	assert.match(headline([run([], "unknown")]), />—<\/button>/);
+});
+
 test("graph stage and recent-run aggregates preserve known one-hour cache writes", () => {
 	const costs = summary([run([usage({ cacheWrite1hTokens: 20_000 })]), run([usage({ cacheWrite1hTokens: 5000 })], undefined, 2)]);
 	assert.equal(costs.stages.extraction.tokens.cacheWrite1hTokens, 25_000);
