@@ -31,6 +31,20 @@ import { resolvePolicy } from "./file-access.ts";
 const DEFAULT_LIMIT = 100;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 
+/** A folder search skips files it cannot scan. For a file named outright,
+ *  that skip would read as "No matches found", so say why instead. */
+async function assertSearchable(filePath: string, size: number): Promise<void> {
+	const handle = await fs.open(filePath, "r");
+	try {
+		const { buffer, bytesRead } = await handle.read(Buffer.alloc(5), 0, 5, 0);
+		if (buffer.toString("latin1", 0, bytesRead) === "%PDF-") throw new Error(`PDF file, grep only searches plain text: ${filePath}`);
+	} finally {
+		await handle.close();
+	}
+	if (await isBinaryFile(filePath)) throw new Error(`Binary file, grep only searches plain text: ${filePath}`);
+	if (size > MAX_FILE_BYTES) throw new Error(`File is too large to search (${formatSize(size)}, limit ${formatSize(MAX_FILE_BYTES)}): ${filePath}`);
+}
+
 const grepInput = Type.Object({
 	pattern: Type.String({ minLength: 1, description: "Search pattern (regex or literal string)" }),
 	path: Type.Optional(
@@ -74,8 +88,10 @@ export const grepTool: AgentTool<typeof grepInput> = {
 			try { stat = await fs.stat(searchPath); }
 			catch { throw new Error(`Path not found: ${searchPath}`); }
 			const isDirectory = stat.isDirectory();
-			if (!isDirectory) files.push({ filePath: searchPath, searchPath, isDirectory });
-			else {
+			if (!isDirectory) {
+				await assertSearchable(searchPath, stat.size);
+				files.push({ filePath: searchPath, searchPath, isDirectory });
+			} else {
 				const result = await walkFiles(searchPath, (filePath) => {
 					if (input.glob && !matchGlob(path.relative(searchPath, filePath).split(path.sep).join("/"), input.glob)) return false;
 					files.push({ filePath, searchPath, isDirectory });
