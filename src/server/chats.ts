@@ -38,6 +38,7 @@ export type ChatDeleteOutcome =
 	| { ok: false; status: 404; code: "not_found"; error: string }
 	| { ok: false; status: 409; code: "turn_in_flight" | "jobs_running"; error: string; jobIds: string[] }
 	| { ok: false; status: 503; code: "extraction_winding_down"; error: string }
+	| { ok: false; status: 500; code: "delete_failed"; error: string }
 	| {
 			ok: true;
 			mode: ChatDeleteMode;
@@ -164,11 +165,15 @@ export function deleteIdleChatRecord(chatId: string): Extract<ChatDeleteOutcome,
 	return { ok: true };
 }
 
-function finishChatDeletion(chatId: string, mode: ChatDeleteMode): Extract<ChatDeleteOutcome, { ok: true }> {
+function finishChatDeletion(chatId: string, mode: ChatDeleteMode): Extract<ChatDeleteOutcome, { ok: true } | { status: 500 }> {
 	// THE SYNC BLOCK — no awaits below (see the doc comment). Order:
 	// ledgers → jobs → the chat record.
 	const stats = deleteChatTraces(stores.graphStore, chatId, mode);
 	const jobsRemoved = finishChatRecordDeletion(chatId);
+	// ChatStore can swallow unlink failures. Re-running DELETE finishes the job.
+	if (stores.chatStore.getChat(chatId)) {
+		return { ok: false, status: 500, code: "delete_failed", error: "The session file could not be removed. Some of its data may already be gone. Try again." };
+	}
 	return { ok: true, mode, stats, jobsRemoved, graphRevision: graphRevision() };
 }
 

@@ -937,6 +937,20 @@ describe("session deletion (deleteChatTraces + deleteChatSession, wave 6)", () =
 		// And a second call is an honest 404.
 		assert.deepEqual(await deleteChatSession(dA.id, "delete-nodes"), { ok: false, status: 404, code: "not_found", error: "No such session" });
 	});
+
+	it("deleteChatSession: a session file that could not be removed is a failure, and a retry finishes it", async () => {
+		const { dA } = buildTwoSessionScenario();
+		const deleteChat = chatStore.deleteChat;
+		try {
+			chatStore.deleteChat = () => false; // the store swallows unlink errors
+			const outcome = await deleteChatSession(dA.id, "delete-nodes");
+			assert.ok(!outcome.ok && outcome.status === 500, "a session still on disk is not reported as deleted");
+			assert.equal(outcome.code, "delete_failed");
+			assert.ok(chatStore.getChat(dA.id), "the session is still there to retry");
+		} finally { chatStore.deleteChat = deleteChat; }
+		assert.equal((await deleteChatSession(dA.id, "delete-nodes")).ok, true);
+		assert.equal(chatStore.getChat(dA.id), null);
+	});
 });
 
 // ─── single-node deletion (node interlude, full death) ───────────────────────
