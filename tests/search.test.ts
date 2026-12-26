@@ -171,6 +171,13 @@ describe("braveProvider (wire shape per Brave's dashboard docs, verified 2026-09
 		assert.deepEqual(hits, [{ title: "Example", url: "https://example.com/b", snippet: "a description" }]);
 	});
 
+	it("asks for plain text snippets, without <strong> around query matches", async () => {
+		const provider = braveProvider("brave-throwaway-key-00001", stubFetch({ web: { results: [] } }, (url) => {
+			assert.equal(new URL(url).searchParams.get("text_decorations"), "false");
+		}));
+		await provider.search("test query", 5);
+	});
+
 	it("surfaces the HTTP status on failure", async () => {
 		const provider = braveProvider("brave-throwaway-key-00001", async () =>
 			new Response("rate limited", { status: 429 }),

@@ -92,7 +92,8 @@ export function tavilyProvider(apiKey: string, fetchFn: FetchLike = fetch): Sear
 /** Brave: GET https://api.search.brave.com/res/v1/web/search with the
  *  key in the X-Subscription-Token header. VERIFIED against Brave's
  *  dashboard docs, 2026-09-20: count max 20; response
- *  {web: {results: [{title, url, description, …}]}}. */
+ *  {web: {results: [{title, url, description, …}]}}. Snippets mark query
+ *  matches with <strong> unless text_decorations is false. */
 export function braveProvider(apiKey: string, fetchFn: FetchLike = fetch): SearchProvider {
 	return {
 		id: "brave",
@@ -101,6 +102,7 @@ export function braveProvider(apiKey: string, fetchFn: FetchLike = fetch): Searc
 			const url = new URL("https://api.search.brave.com/res/v1/web/search");
 			url.searchParams.set("q", query);
 			url.searchParams.set("count", String(Math.min(count, 20)));
+			url.searchParams.set("text_decorations", "false");
 			const resp = await fetchFn(url.toString(), {
 				headers: {
 					accept: "application/json",
