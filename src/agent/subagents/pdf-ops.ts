@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { MATCH_TIMEOUT_MS, matchLines } from "../tools/match-lines.ts";
 import { documentToMarkdown, type PdfPage } from "./pdf-markdown.ts";
 
 /**
@@ -293,13 +294,16 @@ export async function pdfSearch(
 	}
 	const hits: PdfSearchHit[] = [];
 	const pageTexts = new Map<number, string>();
-	for (const page of await documentToMarkdown(doc)) {
+	const pages = await documentToMarkdown(doc);
+	const deadline = Date.now() + MATCH_TIMEOUT_MS; // for the whole document, not per page
+	for (const page of pages) {
 		const i = page.number;
 		const text = pageMarkdown(page);
 		pageTexts.set(i, text);
 		const lines = text.split("\n");
-		for (let ln = 0; ln < lines.length; ln++) {
-			if (!pattern.test(lines[ln]!)) continue;
+		const matches = matchLines(pattern, lines, deadline - Date.now());
+		if (matches === null) throw new Error("The pattern takes too long to match. Simplify it or set literal.");
+		for (const ln of matches) {
 			const start = Math.max(0, ln - contextLines);
 			const end = Math.min(lines.length, ln + contextLines + 1);
 			const context = lines
