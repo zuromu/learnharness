@@ -377,6 +377,24 @@ describe("grep (pi port)", () => {
 		assert.equal(out, "No matches found");
 	});
 
+	it("a pattern that backtracks forever is stopped, and the next search still works", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "lh-grep-slow-"));
+		try {
+			await fs.writeFile(path.join(dir, "slow.txt"), `${"a".repeat(32)}b\n`);
+			const slow = await runText(grepTool, { pattern: "^(a+)+$", path: dir });
+			assert.match(slow, /^Search stopped: the pattern takes too long to match\./);
+
+			await fs.writeFile(path.join(dir, "a-fast.txt"), "aaa\n");
+			const partial = await runText(grepTool, { pattern: "^(a+)+$", path: dir });
+			assert.match(partial, /^a-fast\.txt:1: aaa\n/, "matches found before the slow file are kept");
+			assert.match(partial, /\[search stopped early, the pattern takes too long to match\./);
+
+			assert.equal(await runText(grepTool, { pattern: "aaa$", path: dir }), "a-fast.txt:1: aaa");
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("a named file it cannot search is an error, never \"No matches found\"", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "lh-grep-named-"));
 		try {

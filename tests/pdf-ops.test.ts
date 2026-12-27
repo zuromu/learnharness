@@ -73,6 +73,17 @@ describe("pdf-ops — the pdfjs text layer", () => {
 		}
 	});
 
+	it("pdfSearch stops a pattern that backtracks forever", async () => {
+		const file = path.join(os.tmpdir(), `pdf-ops-slow-${process.pid}.pdf`);
+		fs.writeFileSync(file, tinyPdf([{ runs: [{ text: `${"a".repeat(32)}b`, x: 72, y: 700 }] }]));
+		try {
+			await assert.rejects(() => pdfSearch(file, "^(a+)+$"), /takes too long to match/);
+			assert.equal((await pdfSearch(file, "a+b$")).hits.length, 1);
+		} finally {
+			fs.rmSync(file, { force: true });
+		}
+	});
+
 	it("search retains repeated numeric margin statements and extraction preserves word breaks", async () => {
 		const file = path.join(os.tmpdir(), `pdf-ops-preserved-${process.pid}.pdf`);
 		fs.writeFileSync(file, tinyPdf([5, 10].map((dose) => ({ runs: [

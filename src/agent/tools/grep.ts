@@ -16,6 +16,7 @@ import {
 	WALK_TIMEOUT_MS,
 } from "./fs-shared.ts";
 import { resolvePolicy } from "./file-access.ts";
+import { matchLines } from "./match-lines.ts";
 
 /**
  * The grep tool — sources v1 (2026-09-19): pi's dist/core/tools/grep.js
@@ -113,6 +114,7 @@ export const grepTool: AgentTool<typeof grepInput> = {
 		// file; abort lands mid-scan with partial results.
 		const scanDeadline = Date.now() + WALK_TIMEOUT_MS;
 		let scanTimedOut = false;
+		let patternTooSlow = false;
 
 		for (const { filePath, searchPath, isDirectory } of files) {
 			if (ctx?.signal?.aborted) {
@@ -147,21 +149,24 @@ export const grepTool: AgentTool<typeof grepInput> = {
 				? path.relative(searchPath, filePath).split(path.sep).join("/")
 				: path.basename(filePath);
 
-			for (let i = 0; i < lines.length; i++) {
-				if (regex.test(lines[i]!)) {
-					if (matchCount >= effectiveLimit) {
-						limitReached = true;
-						break;
-					}
-					matchCount++;
-					const start = contextValue > 0 ? Math.max(1, i + 1 - contextValue) : i + 1;
-					const end = contextValue > 0 ? Math.min(lines.length, i + 1 + contextValue) : i + 1;
-					for (let current = start; current <= end; current++) {
-						const { text, wasTruncated } = truncateGrepLine(lines[current - 1] ?? "");
-						if (wasTruncated) linesTruncated = true;
-						// pi's format: ':' for match lines, '-' for context lines.
-						outLines.push(current === i + 1 ? `${rel}:${current}: ${text}` : `${rel}-${current}- ${text}`);
-					}
+			const matches = matchLines(regex, lines);
+			if (matches === null) {
+				patternTooSlow = true; // it would stall on the next files too
+				break;
+			}
+			for (const i of matches) {
+				if (matchCount >= effectiveLimit) {
+					limitReached = true;
+					break;
+				}
+				matchCount++;
+				const start = contextValue > 0 ? Math.max(1, i + 1 - contextValue) : i + 1;
+				const end = contextValue > 0 ? Math.min(lines.length, i + 1 + contextValue) : i + 1;
+				for (let current = start; current <= end; current++) {
+					const { text, wasTruncated } = truncateGrepLine(lines[current - 1] ?? "");
+					if (wasTruncated) linesTruncated = true;
+					// pi's format: ':' for match lines, '-' for context lines.
+					outLines.push(current === i + 1 ? `${rel}:${current}: ${text}` : `${rel}-${current}- ${text}`);
 				}
 			}
 			if (limitReached) break;
@@ -174,6 +179,7 @@ export const grepTool: AgentTool<typeof grepInput> = {
 				: "Search aborted before any results.");
 		}
 		if (outLines.length === 0) {
+			if (patternTooSlow) return finish("Search stopped: the pattern takes too long to match. Simplify it or set literal.");
 			return finish(timedOut || scanTimedOut
 				? `Search timed out after 10s with no matches yet. Narrow the search to a subdirectory.`
 				: "No matches found");
@@ -183,6 +189,7 @@ export const grepTool: AgentTool<typeof grepInput> = {
 		if (linesTruncated) notices.push(`Some lines truncated to ${GREP_MAX_LINE_LENGTH} chars. Use read tool to see full lines`);
 		if (truncated) notices.push(`${formatSize(MAX_OUTPUT_BYTES)} limit reached`);
 		if (timedOut || scanTimedOut) notices.push("search timed out after 10s — partial results, narrow the directory");
+		if (patternTooSlow) notices.push("search stopped early, the pattern takes too long to match. Simplify it or set literal");
 		return finish(content);
 	}),
 };
