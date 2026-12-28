@@ -207,6 +207,43 @@ describe("web_fetch — PDF pointer + source header", () => {
 	});
 });
 
+describe("web_fetch decodes pages that are not UTF-8", () => {
+	async function fetchBytes(contentType: string, bytes: Uint8Array): Promise<string> {
+		safeFetchOverride.current = async () => new Response(new Uint8Array(bytes), { headers: { "content-type": contentType } });
+		try {
+			return asText(await createWebTools(() => null).web_fetch!.execute!("t-charset", { url: "https://example.com/old-page" }));
+		} finally {
+			safeFetchOverride.current = undefined;
+		}
+	}
+	/** One byte per character, so \x escapes are the raw bytes of a legacy page. */
+	const raw = (text: string) => Buffer.from(text, "latin1");
+	const article = (head: string, sentence: string) =>
+		raw(`<html><head>${head}<title>Notes</title></head><body><article>${`<p>${sentence} This paragraph is long enough for the reader to keep it.</p>`.repeat(8)}</article></body></html>`);
+
+	it("uses the charset in the content-type header", async () => {
+		const out = await fetchBytes('text/plain; charset="Windows-1252"', raw("\x93caf\xe9\x94 costs \x805"));
+		assert.ok(out.endsWith("\u201ccaf\u00e9\u201d costs \u20ac5"), out);
+	});
+
+	it("uses the charset in an HTML meta tag when the header has none", async () => {
+		const short = await fetchBytes("text/html", article('<meta charset="iso-8859-1">', "Th\xe9or\xe8me de Rolle."));
+		assert.match(short, /Th\u00e9or\u00e8me de Rolle/);
+		const long = await fetchBytes(
+			"text/html",
+			article('<meta http-equiv="Content-Type" content="text/html; charset=shift_jis">', "\x90\x94\x8aw."),
+		);
+		assert.match(long, /\u6570\u5b66/);
+	});
+
+	it("keeps a UTF-8 page readable when its declared charset is wrong or unknown", async () => {
+		const utf8 = new TextEncoder().encode("na\u00efve caf\u00e9");
+		assert.ok((await fetchBytes("text/plain; charset=iso-8859-1", utf8)).endsWith("na\u00efve caf\u00e9"));
+		assert.ok((await fetchBytes("text/plain; charset=bogus", utf8)).endsWith("na\u00efve caf\u00e9"));
+		assert.ok((await fetchBytes("text/plain; charset=bogus", raw("caf\xe9 notes"))).endsWith("caf\ufffd notes"));
+	});
+});
+
 describe("research downloads stop at their size cap", () => {
 	const CHUNK = 1024 * 1024;
 	const TOTAL_CHUNKS = 64;

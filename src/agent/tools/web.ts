@@ -97,6 +97,29 @@ function htmlToMarkdown(html: string): { title: string; content: string } | null
 	return { title: article.title ?? "", content: markdown };
 }
 
+/** Page bytes as text. Valid UTF-8 is always read as UTF-8, because servers often
+ *  declare a legacy charset for UTF-8 pages. Anything else uses the charset from
+ *  the header, then from an HTML meta tag. */
+function decodePage(bytes: Uint8Array, contentType: string): string {
+	try {
+		return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+	} catch {
+		/* not UTF-8 */
+	}
+	let charset = contentType.match(/charset\s*=\s*["']?([^\s"';]+)/i)?.[1];
+	if (!charset && /html/i.test(contentType)) {
+		const head = new TextDecoder("latin1").decode(bytes.subarray(0, 1024));
+		charset = head.match(/<meta[^>]*?charset\s*=\s*["']?([^\s"';/>]+)/i)?.[1];
+		// A tag readable as single bytes cannot be in a UTF-16 page.
+		if (charset && /^utf-16/i.test(charset)) charset = undefined;
+	}
+	try {
+		return new TextDecoder(charset).decode(bytes);
+	} catch {
+		return new TextDecoder().decode(bytes); // unknown charset name
+	}
+}
+
 async function fetchAndExtract(url: string, signal?: AbortSignal): Promise<string> {
 	if (signal?.aborted) throw new Error("Operation aborted");
 	const resp = await safeFetch(url, {
@@ -133,8 +156,9 @@ async function fetchAndExtract(url: string, signal?: AbortSignal): Promise<strin
 		await resp.body?.cancel().catch(() => undefined);
 		throw new Error(`Unsupported content type: ${contentType.split(";")[0]}`);
 	}
-	const text = new TextDecoder().decode(
+	const text = decodePage(
 		await readBoundedBytes(resp, MAX_RESPONSE_BYTES, "Response too large", signal),
+		contentType,
 	);
 	if (signal?.aborted) throw new Error("Operation aborted");
 	if (!normalizedContentType.includes("html")) return `${sourceLine}\n\n${truncate(text)}`; // plain text / markdown / code
